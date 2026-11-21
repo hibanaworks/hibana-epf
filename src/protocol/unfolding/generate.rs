@@ -553,6 +553,23 @@ fn retained_seed(
                     rank += 1;
                 }
             }
+            let overlap = if focus.is_none()
+                && counts[mapped[right]] == continuation.end - continuation.start
+            {
+                overlapping_delivery(
+                    captures,
+                    session,
+                    (key, visit),
+                    continuation.start..continuation.end,
+                )
+                .and_then(|origin| {
+                    let right = visit_range((steps, counts), (mapped[at], mapped[right]), 0)?;
+                    let start = right[0] + origin - continuation.start;
+                    Some([start, start + 1])
+                })
+            } else {
+                None
+            };
             let step = if let Some((_, focus)) = focus {
                 let Some(next) = append(
                     Unfold::Once(mapped[body]),
@@ -569,20 +586,19 @@ fn retained_seed(
                     next,
                     focus,
                 }
-            } else if observed_before(
-                captures,
-                session,
-                (key, visit, [region.start, region.end]),
-                (key, 0, [continuation.start, continuation.end]),
-            ) == Some(true)
+            } else if overlap.is_some()
+                || observed_before(
+                    captures,
+                    session,
+                    (key, visit, [region.start, region.end]),
+                    (key, 0, [continuation.start, continuation.end]),
+                ) == Some(true)
             {
-                // This actor entered its later body before receiving the
-                // continuation, and completed that body afterwards. Keep
-                // the existing continuation subtree and overlap the next
-                // explicit visit with it, including inside an enclosing roll.
-                // This only prefers an existing source derivation; its
-                // selection and complete capture still pass the checker.
-                let Some(focus) = visit_range((steps, counts), (mapped[at], mapped[right]), 0)
+                // If one delivery straddles reentry, overlap that message only.
+                // Earlier work in the continuation can use the same resource
+                // as the repeated body and must retain its source order.
+                let Some(focus) = overlap
+                    .or_else(|| visit_range((steps, counts), (mapped[at], mapped[right]), 0))
                 else {
                     return size;
                 };
@@ -642,6 +658,57 @@ fn retained_seed(
         }
     }
     count
+}
+
+// A repeated body can start after a continuation send at its sender but
+// before that delivery at its receiver. Compare ordinals only within one
+// producer and actor. The candidate still has to pass the execution checker.
+fn overlapping_delivery(
+    captures: &[Capture<'_>],
+    session: u32,
+    roll: (u16, usize),
+    continuation: core::ops::Range<usize>,
+) -> Option<usize> {
+    let reset = |capture: &Capture<'_>, actor| {
+        capture
+            .records()
+            .iter()
+            .filter(|record| {
+                record.arg0() == session
+                    && record.id() == tap::SCOPE_REENTRY
+                    && record.arg1() >> 16 == u32::from(roll.0)
+                    && record.causal_key() >> 8 == actor
+            })
+            .nth(roll.1 - 1)
+            .map(|r| r.ts())
+    };
+    let mut overlap = None;
+    for capture in captures {
+        for recv in capture.records().iter().filter(|record| {
+            record.arg0() == session
+                && record.id() == tap::ENDPOINT_RECV
+                && continuation.contains(&usize::from(record.arg1() as u16))
+        }) {
+            let origin = recv.arg1() as u16;
+            if reset(capture, recv.causal_key() >> 8).is_none_or(|at| at >= recv.ts()) {
+                continue;
+            }
+            if captures.iter().any(|producer| {
+                producer.records().iter().any(|send| {
+                    send.arg0() == session
+                        && send.id() == tap::ENDPOINT_SEND
+                        && send.arg1() as u16 == origin
+                        && reset(producer, send.causal_key() >> 8).is_some_and(|at| send.ts() < at)
+                })
+            }) {
+                if overlap.is_some_and(|previous| previous != usize::from(origin)) {
+                    return None;
+                }
+                overlap = Some(usize::from(origin));
+            }
+        }
+    }
+    overlap
 }
 
 fn more_visit(steps: &[Unfold], index: usize) -> usize {
@@ -1163,6 +1230,39 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn delivery_across_reentry_compares_each_endpoint_to_its_own_visit() {
+        let scope = 20;
+        let sender = [
+            observation(0, tap::ENDPOINT_SEND, 0, 6),
+            observation(1, tap::ENDPOINT_SEND, 0, 7),
+            observation(2, tap::SCOPE_REENTRY, 0, u32::from(scope) << 16),
+        ];
+        let receiver = [
+            observation(0, tap::ENDPOINT_RECV, 1 << 8, 6),
+            observation(1, tap::SCOPE_REENTRY, 1 << 8, u32::from(scope) << 16),
+            observation(2, tap::ENDPOINT_RECV, 1 << 8, 7),
+        ];
+        let captures = [
+            Capture::new(&receiver, Some(3)).unwrap(),
+            Capture::new(&sender, Some(3)).unwrap(),
+        ];
+        assert_eq!(
+            overlapping_delivery(&captures, 1, (scope, 1), 6..8),
+            Some(7)
+        );
+        assert_eq!(overlapping_delivery(&captures, 1, (scope, 1), 6..7), None);
+        assert_eq!(overlapping_delivery(&captures, 1, (scope, 2), 6..8), None);
+        assert_eq!(overlapping_delivery(&captures, 2, (scope, 1), 6..8), None);
+        let receiver = [
+            observation(0, tap::SCOPE_REENTRY, 1 << 8, u32::from(scope) << 16),
+            observation(1, tap::ENDPOINT_RECV, 1 << 8, 6),
+            observation(2, tap::ENDPOINT_RECV, 1 << 8, 7),
+        ];
+        let ambiguous = [captures[1], Capture::new(&receiver, Some(3)).unwrap()];
+        assert_eq!(overlapping_delivery(&ambiguous, 1, (scope, 1), 6..8), None);
     }
 
     #[test]
