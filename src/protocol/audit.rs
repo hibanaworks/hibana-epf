@@ -171,7 +171,10 @@ impl<'p> Protocol<'p> {
                         search,
                     )
                 };
-                let mut derivations = Derivations::new(*self, &mut *unfolding, search);
+                // Seeding is finished. Its per-origin words are free until the
+                // next seed, and the derivation enumerator uses only node rows.
+                let (nodes, counts) = search.split_at_mut(8 * capacity);
+                let mut derivations = Derivations::new(*self, &mut *unfolding, nodes);
                 while let Some(size) = seed
                     .take()
                     .or_else(|| if observed { None } else { derivations.next() })
@@ -186,7 +189,7 @@ impl<'p> Protocol<'p> {
                         captures,
                         (session, layout.sources.len()),
                         (0..source.event_count()).map(|event| source.origin(event).unwrap()),
-                        scratch,
+                        counts,
                     ) {
                         continue;
                     }
@@ -198,22 +201,28 @@ impl<'p> Protocol<'p> {
                     }
                     let mut retained = 0;
                     loop {
-                        let selected = route_choices(
-                            source, parts, choices, retained, captures, session, scratch,
-                        );
-                        if let Ok(path) = source.select_in(
-                            read_choices(&choices[..3 * selected]),
-                            actors,
+                        let slack = &mut actors[..layout.sources.len()];
+                        for (slot, &[send, recv]) in slack.iter_mut().zip(counts.as_chunks::<2>().0)
+                        {
+                            *slot = send.min(recv);
+                        }
+                        let candidate = route_choices(
+                            source,
                             parts,
+                            choices,
+                            retained,
+                            (captures, session),
                             scratch,
-                        ) && enough_occurrences(
-                            captures,
-                            (session, layout.sources.len()),
-                            (0..source.event_count())
-                                .filter(|&event| path.actors(event).is_some())
-                                .map(|event| path.origin(event).unwrap()),
-                            scratch,
-                        ) {
+                            slack,
+                        );
+                        if let Ok(selected) = candidate
+                            && let Ok(path) = source.select_in(
+                                read_choices(&choices[..3 * selected]),
+                                actors,
+                                parts,
+                                scratch,
+                            )
+                        {
                             match path.interpret(
                                 captures,
                                 ExecutionStorage {
@@ -235,6 +244,7 @@ impl<'p> Protocol<'p> {
                         if observed {
                             break;
                         }
+                        let selected = candidate.unwrap_or_else(|failed_prefix| failed_prefix);
                         let Some(index) = (0..selected).rev().find(|&i| {
                             (choices[3 * i + 2] != 0)
                                 == route_preference(
@@ -329,10 +339,12 @@ fn route_choices(
     parts: &[usize],
     choices: &mut [usize],
     retained: usize,
-    captures: &[Capture<'_>],
-    session: u32,
+    (captures, session): (&[Capture<'_>], u32),
     stack: &mut [usize],
-) -> usize {
+    slack: &mut [usize],
+) -> Result<usize, usize> {
+    let origin_start = Layout::binary_words(source.event_count()).unwrap();
+    let origins = &parts[origin_start..origin_start + source.event_count()];
     let mut depth = 2;
     stack[..2].copy_from_slice(&[0, source.event_count()]);
     let mut count = 0;
@@ -363,6 +375,19 @@ fn route_choices(
                     usize::from(right),
                 ]);
                 count += 1;
+                // This sibling is inactive in every completion of the prefix.
+                // A copy in a different visit still supplies its own budget.
+                let discarded = if right {
+                    span[0]..split
+                } else {
+                    split..span[1]
+                };
+                for &origin in &origins[discarded] {
+                    let Some(left) = slack[origin].checked_sub(1) else {
+                        return Err(count);
+                    };
+                    slack[origin] = left;
+                }
                 stack[depth..depth + 2].copy_from_slice(&if right {
                     [split, span[1]]
                 } else {
@@ -376,7 +401,7 @@ fn route_choices(
             }
         }
     }
-    count
+    Ok(count)
 }
 
 // Search the observed arm first. This is a preference, not a reconstructed
@@ -575,11 +600,69 @@ mod tests {
             .unwrap();
         let mut choices = [0; 12];
         assert_eq!(
-            route_choices(source, &parts, &mut choices, 0, &captures, 1, &mut search),
-            2
+            route_choices(
+                source,
+                &parts,
+                &mut choices,
+                0,
+                (&captures, 1),
+                &mut search,
+                &mut [usize::MAX; 2]
+            ),
+            Ok(2)
         );
         assert!(read_choices(&choices).next().unwrap().right);
         assert!(!read_choices(&choices).nth(1).unwrap().right);
+    }
+
+    #[test]
+    fn pruned_prefixes_match_all_completions_of_two_visits() {
+        let global = g::route(
+            g::send::<7, 7, g::Msg<1, ()>>(),
+            g::send::<7, 7, g::Msg<2, ()>>(),
+        )
+        .roll();
+        let snapshot = tap::projected(&project::<7>(&global)).collect::<std::vec::Vec<_>>();
+        let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+        let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+        let steps = [Unfold::Source, Unfold::Once(0), Unfold::More([1, 0])];
+        let mut proof = [0; 15];
+        let source = protocol.unfolding(&steps, &mut proof).unwrap();
+        let mut parts = vec![0; Layout::path_index_words(4).unwrap()];
+        let mut actors = [0; 4];
+        let mut stack = [0; 8];
+        source
+            .index_source(&mut parts, &mut actors, &mut stack)
+            .unwrap();
+        for left in 0..=2 {
+            for right in 0..=2 {
+                for first in 0..=1 {
+                    for second in 0..=1 {
+                        let mut choices = [0, 0, first, 0, 0, second];
+                        let result = route_choices(
+                            source,
+                            &parts,
+                            &mut choices,
+                            2,
+                            (&[], 1),
+                            &mut stack,
+                            &mut [2 - left, 2 - right],
+                        );
+                        let supplies = |a, b| {
+                            let right_visits = a + b;
+                            left <= 2 - right_visits && right <= right_visits
+                        };
+                        assert_eq!(result.is_ok(), supplies(first, second));
+                        if result == Err(1) {
+                            assert!(!(0..=1).any(|other| supplies(first, other)));
+                        }
+                        if left == 2 && first == 1 {
+                            assert_eq!(result, Err(1));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -614,8 +697,16 @@ mod tests {
             .index_source(&mut parts, &mut actors, &mut stack)
             .unwrap();
         assert_eq!(
-            route_choices(source, &parts, &mut choices, 0, &captures, 1, &mut stack),
-            1
+            route_choices(
+                source,
+                &parts,
+                &mut choices,
+                0,
+                (&captures, 1),
+                &mut stack,
+                &mut [usize::MAX; 2]
+            ),
+            Ok(1)
         );
         let first = read_choices(&choices).next().unwrap();
         assert!(first.right);
@@ -632,8 +723,16 @@ mod tests {
         );
         choices[2] ^= 1;
         assert_eq!(
-            route_choices(source, &parts, &mut choices, 1, &captures, 1, &mut stack),
-            1
+            route_choices(
+                source,
+                &parts,
+                &mut choices,
+                1,
+                (&captures, 1),
+                &mut stack,
+                &mut [usize::MAX; 2]
+            ),
+            Ok(1)
         );
         let first = read_choices(&choices).next().unwrap();
         assert!(!first.right);
