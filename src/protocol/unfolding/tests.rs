@@ -127,6 +127,14 @@ fn compare(snapshot: &[TapEvent], steps: &[Unfold]) {
     source
         .index_source(&mut parts, &mut parents, &mut stack)
         .unwrap();
+    let start = Layout::binary_words(source.event_count()).unwrap() + source.event_count();
+    let order = &parts[start..start + source.event_count()];
+    for event in 0..source.event_count() {
+        source.contexts(event, |proof, base, local| {
+            assert_eq!(order[source.leaf_position(proof, base, local)], event);
+            true
+        });
+    }
     let mut actors = vec![0; source.event_count()];
     let mut selection = vec![0; source.path_workspace_len().unwrap()];
     let path = source

@@ -546,16 +546,27 @@ impl SourcePath<'_, '_, '_> {
                 // an earlier visit that supplied completion credit. Preserve
                 // the actual prefix at every incoming receipt; retaining the
                 // old actors alone would not preserve that credit.
-                if !source.has_repeated_visits()
-                    || history.clone().enumerate().all(|(index, committed)| {
-                        !matches!(committed, SourcePoint::Received(_))
-                            || path
-                                .missing(history.clone().take(index), committed, |prior| {
-                                    history.clone().take(index).any(|entry| entry == prior)
-                                })
-                                .is_none()
-                    })
-                {
+                if !source.has_repeated_visits() {
+                    return true;
+                }
+                // The candidate no longer borrows the selection scratch.
+                // Set each bit after checking the point, so membership at
+                // index i describes exactly history[..i], even at a receipt.
+                let seen = &mut scratch[..count];
+                seen.fill(0);
+                if history.clone().enumerate().all(|(index, committed)| {
+                    if matches!(committed, SourcePoint::Received(_))
+                        && path
+                            .missing(history.clone().take(index), committed, |prior| {
+                                seen[prior.event()] & prior.bit() != 0
+                            })
+                            .is_some()
+                    {
+                        return false;
+                    }
+                    seen[committed.event()] |= committed.bit();
+                    true
+                }) {
                     return true;
                 }
             }

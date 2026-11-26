@@ -530,6 +530,9 @@ impl SourcePath<'_, '_, '_> {
         let source = self.source;
         let protocol = source.protocol();
         let layout = Layout::checked(protocol);
+        let count = source.event_count();
+        let start = Layout::binary_words(count).unwrap() + count;
+        let order = &self.index[start..start + count];
         for event in 0..source.event_count() {
             if self.actors(event).is_none() {
                 continue;
@@ -555,38 +558,27 @@ impl SourcePath<'_, '_, '_> {
                 let Some(body) = body else {
                     return true;
                 };
-                let Some(anchor) = (0..source.count(proof))
-                    .find(|&candidate| source.resumption_anchor_contains(proof, candidate))
-                else {
+                let occurrence = |position| order[source.leaf_position(proof, base, position)];
+                let mut first = None;
+                let mut selected = false;
+                for position in 0..source.count(proof) {
+                    if source.resumption_anchor_contains(proof, position) {
+                        if position >= body {
+                            result = Err(PathError::Anchor { event });
+                            return false;
+                        }
+                        let candidate = occurrence(position);
+                        first.get_or_insert(candidate);
+                        selected |= self.actors(candidate).is_some();
+                    }
+                }
+                let Some(first) = first.filter(|_| selected) else {
                     result = Err(PathError::Anchor { event });
                     return false;
                 };
-                if (body..source.count(proof))
-                    .any(|candidate| source.resumption_anchor_contains(proof, candidate))
-                {
-                    result = Err(PathError::Anchor { event });
-                    return false;
-                }
-                let selected =
-                    (0..source.event_count()).any(|candidate| {
-                        self.actors(candidate).is_some()
-                            && source.local_position(candidate, proof, base).is_some_and(
-                                |position| source.resumption_anchor_contains(proof, position),
-                            )
-                    });
-                if !selected {
-                    result = Err(PathError::Anchor { event });
-                    return false;
-                }
-                let (Some(first), Some(next)) = (
-                    source.global_position(proof, base, anchor),
-                    source.global_position(proof, base, body),
-                ) else {
-                    result = Err(PathError::Anchor { event });
-                    return false;
-                };
+                let next = occurrence(body);
                 let row = protocol.records
-                    [layout.sources.start + usize::from(source.origin(event).unwrap())];
+                    [layout.sources.start + usize::from(self.origin(event).unwrap())];
                 let from = (row.arg0() >> 24) as u8;
                 let to = (row.arg0() >> 16) as u8;
                 let uses = core::iter::once(from)
@@ -616,8 +608,8 @@ impl SourcePath<'_, '_, '_> {
             let Some([_, receiver]) = self.actors(event) else {
                 continue;
             };
-            let row = protocol.records
-                [layout.sources.start + usize::from(self.source.origin(event).unwrap())];
+            let row =
+                protocol.records[layout.sources.start + usize::from(self.origin(event).unwrap())];
             if row.causal_key() >> 8 == 1 && row.arg1() == u32::from(role) {
                 owner = usize::from(receiver);
             }

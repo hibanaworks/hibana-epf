@@ -469,9 +469,20 @@ impl Unfolded<'_, '_> {
         position
     }
 
-    pub(super) fn global_position(&self, proof: usize, base: usize, local: usize) -> Option<usize> {
-        (0..self.event_count())
-            .find(|&event| self.local_position(event, proof, base) == Some(local))
+    /// Index of this occurrence in the checked proof-leaf permutation.
+    /// The caller supplies a position in the specified invocation.
+    pub(super) fn leaf_position(
+        &self,
+        mut proof: usize,
+        mut base: usize,
+        mut local: usize,
+    ) -> usize {
+        while let Some((child, offset, position)) = self.context_child(proof, local) {
+            proof = child;
+            base += offset;
+            local = position;
+        }
+        base + local
     }
 
     pub(super) fn copy_range(&self, mut at: usize, event: usize) -> Option<[usize; 2]> {
