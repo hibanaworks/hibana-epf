@@ -553,23 +553,30 @@ fn retained_seed(
                     rank += 1;
                 }
             }
-            let overlap = if focus.is_none()
-                && counts[mapped[right]] == continuation.end - continuation.start
-            {
-                overlapping_delivery(
-                    captures,
-                    session,
-                    (key, visit),
-                    continuation.start..continuation.end,
-                )
-                .and_then(|origin| {
-                    let right = visit_range((steps, counts), (mapped[at], mapped[right]), 0)?;
-                    let start = right[0] + origin - continuation.start;
-                    Some([start, start + 1])
-                })
-            } else {
-                None
-            };
+            let mut overlap = None;
+            if focus.is_none() && counts[mapped[right]] == continuation.end - continuation.start {
+                let tail = continuation.start..continuation.end;
+                let span = |origin| {
+                    let mut leaf =
+                        counts[node] - counts[mapped[right]] + (origin - continuation.start);
+                    // Each insertion into this sequence can shift the original leaf.
+                    for &step in &steps[node + 1..mapped[at] + 1] {
+                        if let Unfold::Alongside { next, focus, .. }
+                        | Unfold::Before { next, focus, .. } = step
+                            && leaf >= focus[0]
+                        {
+                            leaf += counts[next];
+                        }
+                    }
+                    [leaf, leaf + 1]
+                };
+                overlap =
+                    overlapping_delivery(captures, session, (key, visit), tail.clone()).map(span);
+                if overlap.is_none() {
+                    focus = resumed_before_send(captures, session, (key, visit), tail)
+                        .map(|origin| (false, span(origin)));
+                }
+            }
             let step = if let Some((_, focus)) = focus {
                 let Some(next) = append(
                     Unfold::Once(mapped[body]),
@@ -658,6 +665,76 @@ fn retained_seed(
         }
     }
     count
+}
+
+// A participant can start the continuation on one view and resume a retained
+// roll on another view before that view sends in the continuation. Ordinals
+// establish this order only within the same producer and actor.
+fn resumed_before_send(
+    captures: &[Capture<'_>],
+    session: u32,
+    (scope, visit): (u16, usize),
+    continuation: core::ops::Range<usize>,
+) -> Option<usize> {
+    let previous_visits = visit.checked_sub(1)?;
+    let mut selected = None;
+    for capture in captures {
+        let records = capture.records();
+        let tail_send = |record: &tap::TapEvent| {
+            record.arg0() == session
+                && record.id() == tap::ENDPOINT_SEND
+                && continuation.contains(&usize::from(record.arg1() as u16))
+        };
+        for send in records.iter().filter(|record| tail_send(record)) {
+            let actor = send.causal_key() >> 8;
+            let view = send.arg1() >> 24;
+            let Some((index, reset)) = records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    record.arg0() == session
+                        && record.id() == tap::SCOPE_REENTRY
+                        && record.arg1() >> 16 == u32::from(scope)
+                        && record.causal_key() >> 8 == actor
+                })
+                .nth(previous_visits)
+            else {
+                continue;
+            };
+            if reset.ts() >= send.ts()
+                || u32::from(reset.causal_key() as u8) != view
+                || !records[..index]
+                    .iter()
+                    .any(|record| record.causal_key() >> 8 == actor && tail_send(record))
+            {
+                continue;
+            }
+            let mut commits = records[index + 1..].iter().filter(|record| {
+                record.arg0() == session
+                    && record.causal_key() >> 8 == actor
+                    && record.arg1() >> 24 == view
+                    && matches!(record.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
+            });
+            let Some(first) = commits.next() else {
+                continue;
+            };
+            if first.id() != tap::ENDPOINT_SEND
+                || continuation.contains(&usize::from(first.arg1() as u16))
+                || commits
+                    .find(|record| tail_send(record))
+                    .map(|record| record.ts())
+                    != Some(send.ts())
+            {
+                continue;
+            }
+            let origin = usize::from(send.arg1() as u16);
+            if selected.is_some_and(|previous| previous != origin) {
+                return None;
+            }
+            selected = Some(origin);
+        }
+    }
+    selected
 }
 
 // A repeated body can start after a continuation send at its sender but
@@ -1230,6 +1307,51 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_resumed_view_can_send_before_its_return_and_after_a_siblings_return() {
+        let scope = 0x2001u16;
+        let actor = 4u16;
+        let retained_view = 2u8;
+        let sibling_view = 3u8;
+        let send = |ordinal, view: u8, event: u32| {
+            observation(
+                ordinal,
+                tap::ENDPOINT_SEND,
+                actor << 8,
+                u32::from(view) << 24 | event,
+            )
+        };
+        let mut records = [
+            send(0, sibling_view, 7),
+            observation(
+                1,
+                tap::SCOPE_REENTRY,
+                actor << 8 | u16::from(retained_view),
+                u32::from(scope) << 16 | 2,
+            ),
+            send(2, retained_view, 2),
+            send(3, sibling_view, 8),
+            send(4, retained_view, 6),
+            send(5, retained_view, 9),
+        ];
+        let capture = Capture::new(&records, Some(6)).unwrap();
+        assert_eq!(
+            resumed_before_send(&[capture], 1, (scope, 1), 6..10),
+            Some(6)
+        );
+        assert_eq!(resumed_before_send(&[capture], 1, (scope, 2), 6..10), None);
+        let mut other = capture.records()[0];
+        let mut bytes: [u8; 16] = other.into();
+        bytes[6..8].copy_from_slice(&(5u16 << 8).to_be_bytes());
+        other = tap::TapEvent::from(bytes);
+        records[0] = other;
+        let distinct_actor = Capture::new(&records, Some(6)).unwrap();
+        assert_eq!(
+            resumed_before_send(&[distinct_actor], 1, (scope, 1), 6..10),
+            None
+        );
     }
 
     #[test]
