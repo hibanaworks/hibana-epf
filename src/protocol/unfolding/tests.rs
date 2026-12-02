@@ -184,6 +184,58 @@ fn local_commit(
 }
 
 #[test]
+fn the_same_actor_alternates_two_adjacent_rolls() {
+    use crate::{Capture, SourcePoint::Local};
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::send::<7, 7, g::Msg<2, ()>>().roll(),
+    );
+    let snapshot = tap::projected(&project::<7>(&global)).collect::<Vec<_>>();
+    let scopes = snapshot
+        .iter()
+        .filter(|row| {
+            row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1 && row.arg1() & 3 == 0
+        })
+        .map(|row| row.causal_key())
+        .collect::<Vec<_>>();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+
+    for visits in [&[0, 1, 0, 1, 0, 1, 0][..], &[0, 0, 1, 0, 0, 1, 1, 0, 0][..]] {
+        let mut records = Vec::new();
+        for (i, &origin) in visits.iter().enumerate() {
+            let reset = visits[..i]
+                .contains(&origin)
+                .then_some(scopes[usize::from(origin)]);
+            local_commit(&mut records, &snapshot, 7, origin, reset);
+        }
+        let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
+        let mut steps = [Unfold::Source; 48];
+        let mut proof = [0; 5 * 48];
+        let count = generate::observed_seed(
+            protocol,
+            &captures,
+            1,
+            &mut steps,
+            &mut [0; 8 * 48],
+            &mut proof,
+        )
+        .unwrap();
+        let source = protocol.unfolding(&steps[..count], &mut proof).unwrap();
+        let origins = (0..source.event_count())
+            .map(|event| source.origin(event).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(origins, visits);
+        assert!((1..origins.len()).all(|event| source.before(event - 1, event)));
+        let mut path_storage = vec![0; source.path_workspace_len().unwrap()];
+        let path = source.select(&[], &mut path_storage).unwrap();
+        path.check_word(&(0..origins.len()).map(Local).collect::<Vec<_>>())
+            .unwrap();
+    }
+}
+
+#[test]
 fn earlier_visits_stay_before_an_already_resumed_continuation() {
     use crate::{Capture, SourcePoint::Local};
 

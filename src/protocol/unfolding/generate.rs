@@ -76,6 +76,11 @@ pub(crate) fn observed_seed(
                     next: b,
                     ..
                 }
+                | Unfold::Before {
+                    earlier: a,
+                    next: b,
+                    ..
+                }
                 | Unfold::Alongside {
                     earlier: a,
                     next: b,
@@ -109,6 +114,19 @@ pub(crate) fn observed_seed(
                 };
                 descend = Some((child, start, end));
                 None
+            }
+            // A repeated left child can already include the repeated right
+            // child when one actor entered their visits in interleaved order.
+            (2, Head::Sequence([left, _]))
+                if matches!(
+                    layout.head(protocol, layout.canonical(protocol, left)),
+                    Some(Head::Roll(_))
+                ) && matches!(
+                    steps[returned?],
+                    Unfold::Before { .. } | Unfold::After { .. }
+                ) =>
+            {
+                returned.take()
             }
             (2, Head::Sequence(_) | Head::Parallel(_) | Head::Choice(_, _)) => {
                 let mut children = [first[depth], returned.take()?];
@@ -228,16 +246,68 @@ pub(crate) fn observed_seed(
                 } else {
                     let body_step = returned.take()?;
                     let earlier = first[depth];
-                    let roll = append(
-                        if earlier == usize::MAX {
-                            Unfold::Once(body_step)
+                    let sibling = || {
+                        let parent = depth.checked_sub(1)?;
+                        if earlier == usize::MAX || frames[5 * parent + 4] != 2 {
+                            return None;
+                        }
+                        let parent_region = layout.canonical(protocol, get(frames, parent));
+                        let Head::Sequence([_, right]) = layout.head(protocol, parent_region)?
+                        else {
+                            return None;
+                        };
+                        let right = layout.canonical(protocol, right);
+                        let Head::Roll(right_body) = layout.head(protocol, right)? else {
+                            return None;
+                        };
+                        let continuation = first[parent];
+                        if !matches!(steps[continuation], Unfold::More(_)) {
+                            return None;
+                        }
+                        let scope = protocol.records[layout.scopes.start + right_body.first - 1]
+                            .causal_key();
+                        let focus = following_roll_visit(
+                            &records[start..end],
+                            session,
+                            starts[depth + 1] - start,
+                            (scope, right_body),
+                            (continuation, steps, sizes),
+                        )?;
+                        Some((continuation, focus))
+                    };
+                    let step = if earlier == usize::MAX {
+                        Unfold::Once(body_step)
+                    } else if let Some((right, focus)) = sibling() {
+                        let prior = if matches!(steps[earlier], Unfold::More(_) | Unfold::Once(_)) {
+                            append(
+                                Unfold::Sequence([earlier, right]),
+                                &mut output,
+                                steps,
+                                sizes,
+                            )?
                         } else {
-                            Unfold::More([earlier, body_step])
-                        },
-                        &mut output,
-                        steps,
-                        sizes,
-                    )?;
+                            earlier
+                        };
+                        if let Some(span) = focus {
+                            let left_width = sizes[prior] - sizes[right];
+                            let next = append(Unfold::Once(body_step), &mut output, steps, sizes)?;
+                            Unfold::Before {
+                                retained: key,
+                                earlier: prior,
+                                next,
+                                focus: span.map(|x| left_width + x),
+                            }
+                        } else {
+                            Unfold::After {
+                                retained: key,
+                                earlier: prior,
+                                next: body_step,
+                            }
+                        }
+                    } else {
+                        Unfold::More([earlier, body_step])
+                    };
+                    let roll = append(step, &mut output, steps, sizes)?;
                     let next = ends[depth + 1];
                     if next == end {
                         Some(roll)
@@ -275,6 +345,48 @@ pub(crate) fn observed_seed(
             depth -= 1;
         }
     }
+}
+
+// Read one actor's observations within this parent visit. The position is
+// measured in the original right expansion, including each visit's own body.
+fn following_roll_visit(
+    records: &[tap::TapEvent],
+    session: u32,
+    cut: usize,
+    (scope, body): (u16, Region),
+    (mut right, steps, sizes): (usize, &[Unfold], &[usize]),
+) -> Option<Option<[usize; 2]>> {
+    let actor = records.get(cut)?.causal_key() >> 8;
+    let same_actor = |row: &tap::TapEvent| row.arg0() == session && row.causal_key() >> 8 == actor;
+    let reset = |row: &&tap::TapEvent| {
+        same_actor(row) && row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(scope)
+    };
+    let prefix = &records[..cut];
+    if !prefix.iter().any(|row| {
+        same_actor(row)
+            && matches!(row.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
+            && (body.start..body.end).contains(&usize::from(row.arg1() as u16))
+    }) {
+        return None;
+    }
+    let last = more_visit(steps, right);
+    if records.iter().filter(reset).count() != last {
+        return None;
+    }
+    let next_rank = 1 + prefix.iter().filter(reset).count();
+    if next_rank > last {
+        return Some(None);
+    }
+    for rank in (next_rank..=last).rev() {
+        let Unfold::More([prior, _]) = steps[right] else {
+            return None;
+        };
+        if rank == next_rank {
+            return Some(Some([sizes[prior], sizes[right]]));
+        }
+        right = prior;
+    }
+    unreachable!()
 }
 
 enum ResumedVisits {
