@@ -155,6 +155,87 @@ fn observed_roll_visits_cross_a_partly_completed_continuation() {
         .unwrap();
 }
 
+#[test]
+fn one_actor_revisits_the_roll_while_its_peer_finishes_the_continuation() {
+    use crate::{Capture, SourcePoint::Local};
+
+    let global = g::seq(
+        g::par(
+            g::send::<7, 7, g::Msg<1, ()>>(),
+            g::send::<8, 8, g::Msg<2, ()>>(),
+        )
+        .roll(),
+        g::send::<8, 8, g::Msg<3, ()>>(),
+    );
+    let snapshot = tap::projected(&project::<7>(&global)).collect::<Vec<_>>();
+    let roll = snapshot
+        .iter()
+        .find(|row| row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1)
+        .unwrap()
+        .causal_key();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    for continuation_first in [false, true] {
+        let mut records = Vec::new();
+        let mut commit = |actor: u8, origin: u16, reentry: bool| {
+            for kind in [tap::SCOPE_REENTRY, tap::ENDPOINT_SEND] {
+                if kind == tap::SCOPE_REENTRY && !reentry {
+                    continue;
+                }
+                let mut bytes = [0; 16];
+                bytes[..4].copy_from_slice(&(records.len() as u32).to_be_bytes());
+                bytes[4..6].copy_from_slice(&kind.to_be_bytes());
+                bytes[6] = actor;
+                bytes[7] = if kind == tap::SCOPE_REENTRY { actor } else { 1 };
+                bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+                if kind == tap::SCOPE_REENTRY {
+                    bytes[12..14].copy_from_slice(&roll.to_be_bytes());
+                } else {
+                    bytes[12] = actor;
+                    bytes[13] = (snapshot[2 + usize::from(origin)].arg0() >> 8) as u8;
+                }
+                bytes[14..].copy_from_slice(&origin.to_be_bytes());
+                records.push(TapEvent::from(bytes));
+            }
+        };
+        commit(7, 0, false);
+        commit(8, 1, false);
+        if continuation_first {
+            commit(8, 2, false);
+        }
+        commit(7, 0, true);
+        commit(7, 0, true);
+        if !continuation_first {
+            commit(8, 2, false);
+        }
+        let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
+        let mut steps = [Unfold::Source; 32];
+        let mut proof = [0; 5 * 32];
+        let size = generate::observed_seed(
+            protocol,
+            &captures,
+            1,
+            &mut steps,
+            &mut [0; 8 * 32],
+            &mut proof,
+        )
+        .unwrap();
+        let source = protocol.unfolding(&steps[..size], &mut proof).unwrap();
+        let origins: Vec<_> = (0..source.event_count())
+            .map(|i| source.origin(i).unwrap())
+            .collect();
+        assert_eq!(origins, [0, 1, 2, 0, 1, 0, 1]);
+        let mut slots = vec![0; source.path_workspace_len().unwrap()];
+        let path = source.select(&[], &mut slots).unwrap();
+        let word = if continuation_first {
+            [Local(0), Local(1), Local(2), Local(3), Local(5)]
+        } else {
+            [Local(0), Local(1), Local(3), Local(5), Local(2)]
+        };
+        path.check_word(&word).unwrap();
+    }
+}
+
 fn compare(snapshot: &[TapEvent], steps: &[Unfold]) {
     let mut source_storage = vec![0; Protocol::workspace_len(snapshot).unwrap()];
     let protocol = Protocol::new(snapshot, &mut source_storage).unwrap();

@@ -71,6 +71,11 @@ pub(crate) fn observed_seed(
                 | Unfold::Parallel([a, b])
                 | Unfold::Choice([a, b])
                 | Unfold::More([a, b])
+                | Unfold::After {
+                    earlier: a,
+                    next: b,
+                    ..
+                }
                 | Unfold::Alongside {
                     earlier: a,
                     next: b,
@@ -95,11 +100,21 @@ pub(crate) fn observed_seed(
                 if phase == 1 {
                     first[depth] = returned.take()?;
                 }
-                descend = Some((children[phase], start, end));
+                // A late roll visit can refer to the complete continuation.
+                // Emit sequence continuations before building their left roll.
+                let child = if matches!(head, Head::Sequence(_)) {
+                    children[1 - phase]
+                } else {
+                    children[phase]
+                };
+                descend = Some((child, start, end));
                 None
             }
             (2, Head::Sequence(_) | Head::Parallel(_) | Head::Choice(_, _)) => {
-                let children = [first[depth], returned.take()?];
+                let mut children = [first[depth], returned.take()?];
+                if matches!(head, Head::Sequence(_)) {
+                    children.swap(0, 1);
+                }
                 let step = match head {
                     Head::Sequence([left, right]) => {
                         let left = layout.canonical(protocol, left);
@@ -108,12 +123,44 @@ pub(crate) fn observed_seed(
                         {
                             let key =
                                 protocol.records[layout.scopes.start + body.first - 1].causal_key();
-                            let visits = resumed_visits(&records[start..end], session, key, right);
-                            (visits > 0).then_some((key, visits))
+                            resumed_visits(&records[start..end], session, key, body, right)
+                                .map(|placement| (key, placement))
                         } else {
                             None
                         };
-                        if let Some((retained, visits)) = split {
+                        if let Some((retained, ResumedVisits::After(visits))) = split {
+                            // The continuation was emitted first. Use the extra More nodes
+                            // for the sequence and preceding After steps in postorder.
+                            let [mut visit, continuation] = children;
+                            let Unfold::More([_, last_body]) = steps[visit] else {
+                                return None;
+                            };
+                            let last_visit = visit;
+                            for index in 0..visits {
+                                let Unfold::More([prior, _]) = steps[visit] else {
+                                    return None;
+                                };
+                                sizes[visit] = sizes[prior].checked_add(sizes[continuation])?;
+                                steps[visit] = if index + 1 == visits {
+                                    Unfold::Sequence([prior, continuation])
+                                } else {
+                                    let Unfold::More([_, previous_body]) = steps[prior] else {
+                                        return None;
+                                    };
+                                    Unfold::After {
+                                        retained,
+                                        earlier: prior,
+                                        next: previous_body,
+                                    }
+                                };
+                                visit = prior;
+                            }
+                            Unfold::After {
+                                retained,
+                                earlier: last_visit,
+                                next: last_body,
+                            }
+                        } else if let Some((retained, ResumedVisits::Alongside(visits))) = split {
                             // Split the existing roll chain at the observed crossing.
                             // Both halves retain the actual nested bodies for their visits.
                             let [suffix, continuation] = children;
@@ -226,23 +273,25 @@ pub(crate) fn observed_seed(
     }
 }
 
-// Use the same single producer and reset actor as the observed roll builder.
-// A continuation commit and a later reset by that actor are an ordering hint;
-// the proposed overlap still has to pass the independent execution check.
+enum ResumedVisits {
+    Alongside(usize),
+    After(usize),
+}
+
+// Use the observed roll builder's producer and first resetting actor. Commit
+// order suggests a placement; the final execution check establishes legality.
 fn resumed_visits(
     records: &[tap::TapEvent],
     session: u32,
     key: u16,
+    body: Region,
     continuation: Region,
-) -> usize {
+) -> Option<ResumedVisits> {
     let reset =
         |row: &tap::TapEvent| row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(key);
-    let Some(first) = records
+    let first = records
         .iter()
-        .find(|row| row.arg0() == session && reset(row))
-    else {
-        return 0;
-    };
+        .find(|row| row.arg0() == session && reset(row))?;
     let actor = first.causal_key() >> 8;
     let mut crossed = false;
     let mut visits = 0;
@@ -258,7 +307,37 @@ fn resumed_visits(
             visits += 1;
         }
     }
-    visits
+    if crossed {
+        return (visits != 0).then_some(ResumedVisits::Alongside(visits));
+    }
+
+    // A different participant can start the continuation using its earlier
+    // visit while this actor independently revisits the body. Place surplus
+    // visits after that continuation in the source witness. Actual operation
+    // order is still checked against each actor's prefix.
+    let committed_in = |row: &tap::TapEvent, region: Region| {
+        row.arg0() == session
+            && matches!(row.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
+            && (region.start..region.end).contains(&usize::from(row.arg1() as u16))
+    };
+    let at = records
+        .iter()
+        .position(|row| committed_in(row, continuation))?;
+    let peer = records[at].causal_key() >> 8;
+    if !records[..at]
+        .iter()
+        .any(|row| row.causal_key() >> 8 == peer && committed_in(row, body))
+    {
+        return None;
+    }
+    let resets = |slice: &[tap::TapEvent], who| {
+        slice
+            .iter()
+            .filter(|row| row.arg0() == session && row.causal_key() >> 8 == who && reset(row))
+            .count()
+    };
+    let later = resets(records, actor).saturating_sub(resets(&records[..at], peer));
+    (later != 0).then_some(ResumedVisits::After(later))
 }
 
 /// A cheap first candidate for common, uniformly repeated bodies. Counts only
