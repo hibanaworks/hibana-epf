@@ -266,7 +266,11 @@ pub(crate) fn observed_seed(
             starts[depth] = start;
             ends[depth] = end;
         } else if depth == 0 {
-            return Some(output);
+            // A retained roll may be inside the left operand of a sequence.
+            // Its enclosing continuation is available only after the root is built.
+            return Some(retained_seed(
+                protocol, captures, session, steps, output, workspace,
+            ));
         } else {
             depth -= 1;
         }
@@ -604,14 +608,34 @@ fn retained_seed(
     if targets[..size].iter().all(|&parent| parent == usize::MAX) {
         return size;
     }
-    let mut pending = size;
-    while pending != 0 {
-        pending -= 1;
-        if targets[pending] != usize::MAX
-            && let Unfold::More([earlier, _]) = steps[pending]
-            && matches!(steps[earlier], Unfold::More(_))
+    // A later crossing does not move earlier visits that the same actors
+    // entered before the continuation. This also preserves an existing
+    // insertion whose focus was measured after those earlier visits.
+    for at in (0..size).rev() {
+        let parent = targets[at];
+        if parent == usize::MAX {
+            continue;
+        }
+        let Unfold::More([earlier, _]) = steps[at] else {
+            unreachable!();
+        };
+        let Unfold::Sequence([_, right]) = steps[parent] else {
+            unreachable!();
+        };
+        let body = get(rows, at);
+        let tail = get(rows, right);
+        let key = protocol.records[layout.scopes.start + body.first].causal_key();
+        if observed_before(
+            captures,
+            session,
+            (key, more_visit(steps, at), [body.start, body.end]),
+            (key, 0, [tail.start, tail.end]),
+        ) == Some(true)
         {
-            targets[earlier] = targets[pending];
+            targets[at] = usize::MAX;
+        }
+        if matches!(steps[earlier], Unfold::More(_)) {
+            targets[earlier] = parent;
         }
     }
     // Keep the original candidate intact until its replacement fits. The same
@@ -633,30 +657,45 @@ fn retained_seed(
             mapped[at] = mapped[earlier];
             continue;
         }
-        let (step, count) = match steps[at] {
-            Unfold::Source => (Unfold::Source, rows[5 * at + 4]),
-            Unfold::Once(body) => (Unfold::Once(mapped[body]), counts[mapped[body]]),
+        let mut step = steps[at];
+        let has_focus = matches!(step, Unfold::Before { .. } | Unfold::Alongside { .. });
+        let count = match &mut step {
+            Unfold::Source => rows[5 * at + 4],
+            Unfold::Once(body) => {
+                *body = mapped[*body];
+                counts[*body]
+            }
             Unfold::Sequence([a, b])
             | Unfold::Parallel([a, b])
             | Unfold::Choice([a, b])
             | Unfold::More([a, b])
-            | Unfold::Independent([a, b]) => {
-                let children = [mapped[a], mapped[b]];
-                let Some(count) = counts[children[0]].checked_add(counts[children[1]]) else {
+            | Unfold::Independent([a, b])
+            | Unfold::After {
+                earlier: a,
+                next: b,
+                ..
+            }
+            | Unfold::Before {
+                earlier: a,
+                next: b,
+                ..
+            }
+            | Unfold::Alongside {
+                earlier: a,
+                next: b,
+                ..
+            } => {
+                // Focus coordinates refer to the earlier expansion. Keep the
+                // original candidate if moving a visit changes its extent.
+                if has_focus && counts[mapped[*a]] != rows[5 * *a + 4] {
+                    return size;
+                }
+                *a = mapped[*a];
+                *b = mapped[*b];
+                let Some(count) = counts[*a].checked_add(counts[*b]) else {
                     return size;
                 };
-                let step = match steps[at] {
-                    Unfold::Sequence(_) => Unfold::Sequence(children),
-                    Unfold::Parallel(_) => Unfold::Parallel(children),
-                    Unfold::Choice(_) => Unfold::Choice(children),
-                    Unfold::More(_) => Unfold::More(children),
-                    Unfold::Independent(_) => Unfold::Independent(children),
-                    _ => unreachable!(),
-                };
-                (step, count)
-            }
-            Unfold::After { .. } | Unfold::Alongside { .. } | Unfold::Before { .. } => {
-                unreachable!("the uniform seed has no retained insertions")
+                count
             }
         };
         let Some(node) = append(step, count, &mut output, steps, counts) else {

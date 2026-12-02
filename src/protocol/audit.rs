@@ -222,13 +222,28 @@ impl<'p> Protocol<'p> {
                             scratch,
                             slack,
                         );
+                        // route_choices and select_by both visit active branches in
+                        // source order. Consume the candidate once, checking each
+                        // span as the independent ownership traversal reaches it.
+                        let mut chosen = 0;
                         if let Ok(selected) = candidate
-                            && let Ok(path) = source.select_in(
-                                read_choices(&choices[..3 * selected]),
+                            && let Ok(path) = source.select_by(
+                                |span, _, _| {
+                                    let row = choices[..3 * selected]
+                                        .as_chunks::<3>()
+                                        .0
+                                        .get(chosen)
+                                        .filter(|row| row[..2] == span)
+                                        .ok_or(super::PathError::Choice { index: chosen })?;
+                                    chosen += 1;
+                                    Ok(row[2] & 1 != 0)
+                                },
+                                |_, _| true,
                                 actors,
                                 parts,
                                 scratch,
                             )
+                            && chosen == selected
                         {
                             match path.interpret(
                                 captures,

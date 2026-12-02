@@ -155,6 +155,151 @@ fn observed_roll_visits_cross_a_partly_completed_continuation() {
         .unwrap();
 }
 
+fn local_commit(
+    records: &mut Vec<TapEvent>,
+    snapshot: &[TapEvent],
+    actor: u8,
+    origin: u16,
+    reset: Option<u16>,
+) {
+    for kind in [tap::SCOPE_REENTRY, tap::ENDPOINT_SEND] {
+        if kind == tap::SCOPE_REENTRY && reset.is_none() {
+            continue;
+        }
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&(records.len() as u32).to_be_bytes());
+        bytes[4..6].copy_from_slice(&kind.to_be_bytes());
+        bytes[6] = actor;
+        bytes[7] = if kind == tap::SCOPE_REENTRY { actor } else { 1 };
+        bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+        if kind == tap::SCOPE_REENTRY {
+            bytes[12..14].copy_from_slice(&reset.unwrap().to_be_bytes());
+        } else {
+            bytes[12] = actor;
+            bytes[13] = (snapshot[2 + usize::from(origin)].arg0() >> 8) as u8;
+        }
+        bytes[14..].copy_from_slice(&origin.to_be_bytes());
+        records.push(TapEvent::from(bytes));
+    }
+}
+
+#[test]
+fn earlier_visits_stay_before_an_already_resumed_continuation() {
+    use crate::{Capture, SourcePoint::Local};
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::seq(
+            g::send::<7, 7, g::Msg<2, ()>>().roll(),
+            g::send::<7, 7, g::Msg<3, ()>>(),
+        ),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<7>(&global)).collect();
+    let scopes: Vec<_> = snapshot
+        .iter()
+        .filter(|e| {
+            e.id() == tap::PROJECTED_SCOPE && e.causal_key() >> 13 == 1 && e.arg1() & 3 == 0
+        })
+        .map(|e| e.causal_key())
+        .collect();
+    let [left, right] = scopes[..] else {
+        panic!("expected two rolls")
+    };
+    let mut records = Vec::new();
+    let visits = [
+        (0, None),
+        (0, Some(left)),
+        (0, Some(left)),
+        (1, None),
+        (0, Some(left)),
+        (0, Some(left)),
+        (1, Some(right)),
+        (2, None),
+    ];
+    for (origin, reset) in visits {
+        local_commit(&mut records, &snapshot, 7, origin, reset);
+    }
+    let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let mut steps = [Unfold::Source; 32];
+    let mut proof = [0; 5 * 32];
+    let size = generate::observed_seed(
+        protocol,
+        &captures,
+        1,
+        &mut steps,
+        &mut [0; 8 * 32],
+        &mut proof,
+    )
+    .unwrap();
+    let source = protocol.unfolding(&steps[..size], &mut proof).unwrap();
+    let mut slots = vec![0; source.path_workspace_len().unwrap()];
+    let path = source.select(&[], &mut slots).unwrap();
+    // Observe the actual interleaving even when the proof puts repeated
+    // bodies alongside their continuation and gives them earlier indices.
+    let mut used = vec![false; source.event_count()];
+    let mut word = Vec::new();
+    for (origin, _) in visits {
+        let at = (0..used.len())
+            .find(|&at| !used[at] && source.origin(at) == Some(origin))
+            .unwrap();
+        used[at] = true;
+        word.push(Local(at));
+    }
+    assert!(used.iter().all(|used| *used));
+    path.check_word(&word).unwrap();
+}
+
+#[test]
+fn nested_left_roll_resumes_after_the_enclosing_continuation() {
+    use crate::{Capture, SourcePoint::Local};
+
+    let global = g::seq(
+        g::par(
+            g::send::<7, 7, g::Msg<1, ()>>().roll(),
+            g::send::<8, 8, g::Msg<2, ()>>(),
+        ),
+        g::send::<7, 7, g::Msg<3, ()>>(),
+    );
+    let snapshot = tap::projected(&project::<7>(&global)).collect::<Vec<_>>();
+    let roll = snapshot
+        .iter()
+        .find(|row| row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1)
+        .unwrap()
+        .causal_key();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let mut records = vec![];
+    local_commit(&mut records, &snapshot, 7, 0, None);
+    local_commit(&mut records, &snapshot, 8, 1, None);
+    local_commit(&mut records, &snapshot, 7, 2, None);
+    local_commit(&mut records, &snapshot, 7, 0, Some(roll));
+    let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
+    let mut steps = [Unfold::Source; 24];
+    let mut proof = [0; 5 * 24];
+    let size = generate::observed_seed(
+        protocol,
+        &captures,
+        1,
+        &mut steps,
+        &mut [0; 8 * 24],
+        &mut proof,
+    )
+    .unwrap();
+    let source = protocol.unfolding(&steps[..size], &mut proof).unwrap();
+    let origins: Vec<_> = (0..source.event_count())
+        .map(|event| source.origin(event).unwrap())
+        .collect();
+    assert_eq!(origins, [0, 1, 2, 0]);
+    let mut path_storage = vec![0; source.path_workspace_len().unwrap()];
+    source
+        .select(&[], &mut path_storage)
+        .unwrap()
+        .check_word(&[Local(0), Local(1), Local(2), Local(3)])
+        .unwrap();
+}
+
 #[test]
 fn one_actor_revisits_the_roll_while_its_peer_finishes_the_continuation() {
     use crate::{Capture, SourcePoint::Local};
@@ -177,26 +322,14 @@ fn one_actor_revisits_the_roll_while_its_peer_finishes_the_continuation() {
     let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
     for continuation_first in [false, true] {
         let mut records = Vec::new();
-        let mut commit = |actor: u8, origin: u16, reentry: bool| {
-            for kind in [tap::SCOPE_REENTRY, tap::ENDPOINT_SEND] {
-                if kind == tap::SCOPE_REENTRY && !reentry {
-                    continue;
-                }
-                let mut bytes = [0; 16];
-                bytes[..4].copy_from_slice(&(records.len() as u32).to_be_bytes());
-                bytes[4..6].copy_from_slice(&kind.to_be_bytes());
-                bytes[6] = actor;
-                bytes[7] = if kind == tap::SCOPE_REENTRY { actor } else { 1 };
-                bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
-                if kind == tap::SCOPE_REENTRY {
-                    bytes[12..14].copy_from_slice(&roll.to_be_bytes());
-                } else {
-                    bytes[12] = actor;
-                    bytes[13] = (snapshot[2 + usize::from(origin)].arg0() >> 8) as u8;
-                }
-                bytes[14..].copy_from_slice(&origin.to_be_bytes());
-                records.push(TapEvent::from(bytes));
-            }
+        let mut commit = |actor, origin, reentry: bool| {
+            local_commit(
+                &mut records,
+                &snapshot,
+                actor,
+                origin,
+                reentry.then_some(roll),
+            );
         };
         commit(7, 0, false);
         commit(8, 1, false);
