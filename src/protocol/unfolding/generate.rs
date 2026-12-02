@@ -16,6 +16,7 @@ pub(crate) fn observed_seed(
     session: u32,
     steps: &mut [Unfold],
     workspace: &mut [usize],
+    sizes: &mut [usize],
 ) -> Option<usize> {
     let [capture] = captures else {
         return None;
@@ -62,16 +63,31 @@ pub(crate) fn observed_seed(
                 [layout.scopes.start + region.first..layout.scopes.start + region.last]
                 .iter()
                 .all(|marker| marker.causal_key() >> 13 != 1);
-        let append = |step, output: &mut usize, steps: &mut [Unfold]| {
+        let append = |step, output: &mut usize, steps: &mut [Unfold], sizes: &mut [usize]| {
+            let size = match step {
+                Unfold::Source => region.end - region.start,
+                Unfold::Once(body) => sizes[body],
+                Unfold::Sequence([a, b])
+                | Unfold::Parallel([a, b])
+                | Unfold::Choice([a, b])
+                | Unfold::More([a, b])
+                | Unfold::Alongside {
+                    earlier: a,
+                    next: b,
+                    ..
+                } => sizes[a].checked_add(sizes[b])?,
+                _ => unreachable!("observed source constructor"),
+            };
             let at = *output;
             *steps.get_mut(at)? = step;
+            sizes[at] = size;
             *output += 1;
             Some(at)
         };
         let mut descend = None;
         returned = match (phase, head) {
-            (0, _) if compact => Some(append(Unfold::Source, &mut output, steps)?),
-            (0, Head::Message) => Some(append(Unfold::Source, &mut output, steps)?),
+            (0, _) if compact => Some(append(Unfold::Source, &mut output, steps, sizes)?),
+            (0, Head::Message) => Some(append(Unfold::Source, &mut output, steps, sizes)?),
             (
                 0 | 1,
                 Head::Sequence(children) | Head::Parallel(children) | Head::Choice(_, children),
@@ -84,16 +100,66 @@ pub(crate) fn observed_seed(
             }
             (2, Head::Sequence(_) | Head::Parallel(_) | Head::Choice(_, _)) => {
                 let children = [first[depth], returned.take()?];
-                Some(append(
-                    match head {
-                        Head::Sequence(_) => Unfold::Sequence(children),
-                        Head::Parallel(_) => Unfold::Parallel(children),
-                        Head::Choice(_, _) => Unfold::Choice(children),
-                        _ => unreachable!(),
-                    },
-                    &mut output,
-                    steps,
-                )?)
+                let step = match head {
+                    Head::Sequence([left, right]) => {
+                        let left = layout.canonical(protocol, left);
+                        let split = if matches!(steps[children[0]], Unfold::More(_))
+                            && let Some(Head::Roll(body)) = layout.head(protocol, left)
+                        {
+                            let key =
+                                protocol.records[layout.scopes.start + body.first - 1].causal_key();
+                            let visits = resumed_visits(&records[start..end], session, key, right);
+                            (visits > 0).then_some((key, visits))
+                        } else {
+                            None
+                        };
+                        if let Some((retained, visits)) = split {
+                            // Split the existing roll chain at the observed crossing.
+                            // Both halves retain the actual nested bodies for their visits.
+                            let [suffix, continuation] = children;
+                            let mut first_late = suffix;
+                            for _ in 1..visits {
+                                let Unfold::More([prior, _]) = steps[first_late] else {
+                                    return None;
+                                };
+                                first_late = prior;
+                            }
+                            let Unfold::More([prefix, body]) = steps[first_late] else {
+                                return None;
+                            };
+                            steps[first_late] = Unfold::Once(body);
+                            let mut visit = suffix;
+                            loop {
+                                sizes[visit] -= sizes[prefix];
+                                if visit == first_late {
+                                    break;
+                                }
+                                let Unfold::More([prior, _]) = steps[visit] else {
+                                    unreachable!()
+                                };
+                                visit = prior;
+                            }
+                            let earlier = append(
+                                Unfold::Sequence([prefix, continuation]),
+                                &mut output,
+                                steps,
+                                sizes,
+                            )?;
+                            Unfold::Alongside {
+                                retained,
+                                earlier,
+                                next: suffix,
+                                focus: [sizes[prefix], sizes[earlier]],
+                            }
+                        } else {
+                            Unfold::Sequence(children)
+                        }
+                    }
+                    Head::Parallel(_) => Unfold::Parallel(children),
+                    Head::Choice(_, _) => Unfold::Choice(children),
+                    _ => unreachable!(),
+                };
+                Some(append(step, &mut output, steps, sizes)?)
             }
             (phase, Head::Roll(body)) => {
                 // Head::Roll is a real source marker in this traversal. The
@@ -123,6 +189,7 @@ pub(crate) fn observed_seed(
                         },
                         &mut output,
                         steps,
+                        sizes,
                     )?;
                     let next = ends[depth + 1];
                     if next == end {
@@ -157,6 +224,41 @@ pub(crate) fn observed_seed(
             depth -= 1;
         }
     }
+}
+
+// Use the same single producer and reset actor as the observed roll builder.
+// A continuation commit and a later reset by that actor are an ordering hint;
+// the proposed overlap still has to pass the independent execution check.
+fn resumed_visits(
+    records: &[tap::TapEvent],
+    session: u32,
+    key: u16,
+    continuation: Region,
+) -> usize {
+    let reset =
+        |row: &tap::TapEvent| row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(key);
+    let Some(first) = records
+        .iter()
+        .find(|row| row.arg0() == session && reset(row))
+    else {
+        return 0;
+    };
+    let actor = first.causal_key() >> 8;
+    let mut crossed = false;
+    let mut visits = 0;
+    for row in records
+        .iter()
+        .filter(|row| row.arg0() == session && row.causal_key() >> 8 == actor)
+    {
+        if matches!(row.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
+            && (continuation.start..continuation.end).contains(&usize::from(row.arg1() as u16))
+        {
+            crossed = true;
+        } else if crossed && reset(row) {
+            visits += 1;
+        }
+    }
+    visits
 }
 
 /// A cheap first candidate for common, uniformly repeated bodies. Counts only

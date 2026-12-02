@@ -167,6 +167,7 @@ impl<'p> Protocol<'p> {
                         session,
                         &mut *unfolding,
                         search,
+                        proof,
                     )
                 } else {
                     super::unfolding::generate::seed(

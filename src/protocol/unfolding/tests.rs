@@ -48,8 +48,15 @@ fn observed_seed_gives_nested_rolls_their_own_visit_counts() {
         let captures = [crate::Capture::new(&observations, Some(2)).unwrap()];
         let mut steps = [Unfold::Source; 32];
         let mut workspace = [0; 8 * 32];
-        let size = generate::observed_seed(protocol, &captures, 17, &mut steps, &mut workspace)
-            .expect("observed resets suggest a source unfolding");
+        let size = generate::observed_seed(
+            protocol,
+            &captures,
+            17,
+            &mut steps,
+            &mut workspace,
+            &mut [0; 32],
+        )
+        .expect("observed resets suggest a source unfolding");
         let mut proof = vec![0; Protocol::unfolding_workspace_len(&steps[..size])];
         let unfolded = protocol.unfolding(&steps[..size], &mut proof).unwrap();
         let origins = (0..unfolded.event_count())
@@ -57,6 +64,95 @@ fn observed_seed_gives_nested_rolls_their_own_visit_counts() {
             .collect::<Vec<_>>();
         assert_eq!(origins, expected);
     }
+}
+
+#[test]
+fn observed_roll_visits_cross_a_partly_completed_continuation() {
+    use crate::{Acceptance, Capture, ExecutionStorage, RecordId};
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::seq(
+            g::send::<7, 7, g::Msg<2, ()>>(),
+            g::send::<7, 7, g::Msg<3, ()>>(),
+        ),
+    );
+    let snapshot = tap::projected(&project::<7>(&global)).collect::<Vec<_>>();
+    let roll = snapshot
+        .iter()
+        .find(|r| r.id() == tap::PROJECTED_SCOPE && r.causal_key() >> 13 == 1)
+        .unwrap()
+        .causal_key();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    // Finish the first continuation operation, resume twice, then finish its sibling.
+    let mut records = Vec::new();
+    for (reset, origin) in [
+        (false, 0),
+        (true, 0),
+        (false, 1),
+        (true, 0),
+        (true, 0),
+        (false, 2),
+    ] {
+        for kind in [tap::SCOPE_REENTRY, tap::ENDPOINT_SEND] {
+            if kind == tap::SCOPE_REENTRY && !reset {
+                continue;
+            }
+            let (key, arg) = if kind == tap::SCOPE_REENTRY {
+                (0x0707, u32::from(roll) << 16 | origin)
+            } else {
+                let lane = (snapshot[2 + origin as usize].arg0() >> 8) as u8;
+                (0x0701, 7 << 24 | u32::from(lane) << 16 | origin)
+            };
+            let mut bytes = [0; 16];
+            bytes[..4].copy_from_slice(&(records.len() as u32).to_be_bytes());
+            bytes[4..8].copy_from_slice(&(u32::from(kind) << 16 | key).to_be_bytes());
+            bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+            bytes[12..].copy_from_slice(&arg.to_be_bytes());
+            records.push(TapEvent::from(bytes));
+        }
+    }
+    let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
+    let mut steps = [Unfold::Source; 32];
+    let mut proof = [0; 5 * 32];
+    let size = generate::observed_seed(
+        protocol,
+        &captures,
+        1,
+        &mut steps,
+        &mut [0; 8 * 32],
+        &mut proof,
+    )
+    .unwrap();
+    let source = protocol.unfolding(&steps[..size], &mut proof).unwrap();
+    assert_eq!(source.event_count(), 6);
+    let mut slots = vec![0; source.path_workspace_len().unwrap()];
+    let path = source.select(&[], &mut slots).unwrap();
+    let empty = RecordId {
+        producer: 0,
+        ordinal: 0,
+    };
+    let mut order = vec![empty; records.len()];
+    let mut occurrences = vec![None; records.len()];
+    let mut acceptances: [Acceptance; 0] = [];
+    let mut scratch = vec![0; path.interpretation_workspace_len(&captures).unwrap()];
+    let observed = vec![0; records.len()];
+    let witness = path
+        .interpret(
+            &captures,
+            ExecutionStorage {
+                session: 1,
+                observed_producers: &observed,
+                order: &mut order,
+                occurrences: &mut occurrences,
+                acceptances: &mut acceptances,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    path.check_execution(&captures, &witness, &mut scratch)
+        .unwrap();
 }
 
 fn compare(snapshot: &[TapEvent], steps: &[Unfold]) {

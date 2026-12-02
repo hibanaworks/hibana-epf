@@ -456,8 +456,13 @@ subtrees can use `Unfold::Source`. Short temporary space declines this seed,
 without changing the complete derivation domain or caller storage contract.
 Typed
 operations can suggest an arm before a later offer records it. The preference
-groups one actor's observations by enclosing resets, rather than counting each
-message as another visit. These are construction hints, never evidence of a visit.
+groups one actor's observations by enclosing resets. For a sequence whose first
+child is a roll, a commit in the continuation followed by more resets of that
+roll on the same actor suggests a split. The constructor keeps the early visits
+before the continuation and places the later visits alongside it. For example,
+one client can close a file while another continues using the registry. The
+ordering hint comes from one producer's stream. The resulting execution must
+still satisfy the source dependencies for every producer.
 If this candidate fails,
 the constructor enumerates source-typed derivation trees in increasing size,
 including independently repeated parallel bodies and retained-body insertion
