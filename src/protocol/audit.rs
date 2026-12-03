@@ -2,6 +2,7 @@
 use super::{
     ExecutionStorage, ExecutionWitness, InterpretationError, Layout, Protocol, RouteChoice,
     SourcePath, Unfold, Unfolded,
+    interpret::for_each_observation,
     unfolding::{NodeKind, generate::Derivations},
 };
 use crate::Capture;
@@ -158,12 +159,31 @@ impl<'p> Protocol<'p> {
             occurrences,
             acceptances,
         } = execution;
+        let count = captures.iter().map(|capture| capture.records().len()).sum();
+        if order.len() != count {
+            return Err(AuditError::Evidence(InterpretationError::Order {
+                required: count,
+                actual: order.len(),
+            }));
+        }
+        // Reuse the witness's eventual order buffer for this initial guess.
+        // The independent checker still decides which interleaving is valid.
+        for_each_observation(
+            captures,
+            observed_producers,
+            &mut scratch[..captures.len()],
+            |index, id| order[index] = id,
+        )
+        .map_err(AuditError::Evidence)?;
         let (size, selected, accepted) = 'search: {
             for observed in [true, false] {
                 let mut seed = if observed {
+                    let records = order
+                        .iter()
+                        .map(|id| &captures[id.producer].records()[id.ordinal]);
                     super::unfolding::generate::observed_seed(
                         *self,
-                        captures,
+                        (captures, records),
                         session,
                         &mut *unfolding,
                         search,

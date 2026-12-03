@@ -66,6 +66,33 @@ pub enum InterpretationError {
     NoInterpretation,
 }
 
+pub(super) fn for_each_observation(
+    captures: &[Capture<'_>],
+    observed_producers: &[usize],
+    taken: &mut [usize],
+    mut visit: impl FnMut(usize, RecordId),
+) -> Result<(), InterpretationError> {
+    let count: usize = captures.iter().map(|capture| capture.records().len()).sum();
+    if observed_producers.len() != count {
+        return Err(InterpretationError::ObservationOrder {
+            index: observed_producers.len().min(count),
+        });
+    }
+    taken.fill(0);
+    for (index, &producer) in observed_producers.iter().enumerate() {
+        let capture = captures
+            .get(producer)
+            .ok_or(InterpretationError::ObservationOrder { index })?;
+        let ordinal = taken[producer];
+        if ordinal == capture.records().len() {
+            return Err(InterpretationError::ObservationOrder { index });
+        }
+        visit(index, RecordId { producer, ordinal });
+        taken[producer] += 1;
+    }
+    Ok(())
+}
+
 impl SourcePath<'_, '_, '_> {
     /// Nine words per captured record, two per producer, one per expanded
     /// source event, custody space and readiness-query selection space.
@@ -149,27 +176,14 @@ impl SourcePath<'_, '_, '_> {
         let (observation_positions, rest) = rest.split_at_mut(count);
         let (taken, rest) = rest.split_at_mut(captures.len());
         let (producer_offsets, tail) = rest.split_at_mut(captures.len());
-        if observed_producers.len() != count {
-            return Err(InterpretationError::ObservationOrder {
-                index: observed_producers.len().min(count),
-            });
-        }
-        taken.fill(0);
         let mut offset = 0;
         for (producer, capture) in captures.iter().enumerate() {
             producer_offsets[producer] = offset;
             offset += capture.records().len();
         }
-        for (index, &producer) in observed_producers.iter().enumerate() {
-            let Some(capture) = captures.get(producer) else {
-                return Err(InterpretationError::ObservationOrder { index });
-            };
-            if taken[producer] == capture.records().len() {
-                return Err(InterpretationError::ObservationOrder { index });
-            }
-            observation_positions[producer_offsets[producer] + taken[producer]] = index;
-            taken[producer] += 1;
-        }
+        for_each_observation(captures, observed_producers, taken, |index, id| {
+            observation_positions[producer_offsets[id.producer] + id.ordinal] = index;
+        })?;
         self.prepare_completions(captures, completion, tail)?;
         let mut flat = 0;
         let mut needed = 0;

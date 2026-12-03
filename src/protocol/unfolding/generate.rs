@@ -7,23 +7,22 @@ use super::{Head, InsertPart, Layout, Protocol, Region, Unfold, get, insertion_p
 use crate::Capture;
 use hibana::runtime::tap;
 
-/// Prefer one source body per observed visit. A single producer supplies an
-/// arrival order for the reset hints. These cuts only build a candidate:
-/// independent actors may have crossed a cut at different times.
-pub(crate) fn observed_seed(
+/// Prefer one source body per observed visit. Arrival order supplies reset hints
+/// for the candidate only. Independent actors may have crossed a cut at different
+/// times, so the complete execution still needs checking.
+pub(crate) fn observed_seed<'r>(
     protocol: Protocol<'_>,
-    captures: &[Capture<'_>],
+    (captures, records): (
+        &[Capture<'r>],
+        impl ExactSizeIterator<Item = &'r tap::TapEvent> + Clone,
+    ),
     session: u32,
     steps: &mut [Unfold],
     workspace: &mut [usize],
     sizes: &mut [usize],
 ) -> Option<usize> {
-    let [capture] = captures else {
-        return None;
-    };
-    let records = capture.records();
     if steps.is_empty()
-        || !records.iter().any(|event| {
+        || !records.clone().any(|event| {
             event.id() == tap::SCOPE_REENTRY && event.arg0() == session && event.arg1() >> 29 == 1
         })
     {
@@ -141,8 +140,14 @@ pub(crate) fn observed_seed(
                         {
                             let key =
                                 protocol.records[layout.scopes.start + body.first - 1].causal_key();
-                            resumed_visits(&records[start..end], session, key, body, right)
-                                .map(|placement| (key, placement))
+                            resumed_visits(
+                                records.clone().skip(start).take(end - start),
+                                session,
+                                key,
+                                body,
+                                right,
+                            )
+                            .map(|placement| (key, placement))
                         } else {
                             None
                         };
@@ -237,8 +242,10 @@ pub(crate) fn observed_seed(
                 };
                 if phase == 0 {
                     first[depth] = usize::MAX;
-                    let cut = records[start..end]
-                        .iter()
+                    let cut = records
+                        .clone()
+                        .skip(start)
+                        .take(end - start)
                         .position(is_reset)
                         .map_or(end, |offset| start + offset);
                     descend = Some((body, start, cut));
@@ -267,7 +274,7 @@ pub(crate) fn observed_seed(
                         let scope = protocol.records[layout.scopes.start + right_body.first - 1]
                             .causal_key();
                         let focus = following_roll_visit(
-                            &records[start..end],
+                            records.clone().skip(start).take(end - start),
                             session,
                             starts[depth + 1] - start,
                             (scope, right_body),
@@ -313,9 +320,11 @@ pub(crate) fn observed_seed(
                         Some(roll)
                     } else {
                         first[depth] = roll;
-                        let actor = records[next].causal_key() >> 8;
-                        let cut = records[next + 1..end]
-                            .iter()
+                        let actor = records.clone().nth(next)?.causal_key() >> 8;
+                        let cut = records
+                            .clone()
+                            .skip(next + 1)
+                            .take(end - next - 1)
                             .position(|event| is_reset(event) && event.causal_key() >> 8 == actor)
                             .map_or(end, |offset| next + 1 + offset);
                         descend = Some((body, next, cut));
@@ -349,20 +358,20 @@ pub(crate) fn observed_seed(
 
 // Read one actor's observations within this parent visit. The position is
 // measured in the original right expansion, including each visit's own body.
-fn following_roll_visit(
-    records: &[tap::TapEvent],
+fn following_roll_visit<'r>(
+    records: impl Iterator<Item = &'r tap::TapEvent> + Clone,
     session: u32,
     cut: usize,
     (scope, body): (u16, Region),
     (mut right, steps, sizes): (usize, &[Unfold], &[usize]),
 ) -> Option<Option<[usize; 2]>> {
-    let actor = records.get(cut)?.causal_key() >> 8;
+    let actor = records.clone().nth(cut)?.causal_key() >> 8;
     let same_actor = |row: &tap::TapEvent| row.arg0() == session && row.causal_key() >> 8 == actor;
     let reset = |row: &&tap::TapEvent| {
         same_actor(row) && row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(scope)
     };
-    let prefix = &records[..cut];
-    if !prefix.iter().any(|row| {
+    let prefix = records.clone().take(cut);
+    if !prefix.clone().any(|row| {
         same_actor(row)
             && matches!(row.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
             && (body.start..body.end).contains(&usize::from(row.arg1() as u16))
@@ -370,10 +379,10 @@ fn following_roll_visit(
         return None;
     }
     let last = more_visit(steps, right);
-    if records.iter().filter(reset).count() != last {
+    if records.filter(reset).count() != last {
         return None;
     }
-    let next_rank = 1 + prefix.iter().filter(reset).count();
+    let next_rank = 1 + prefix.filter(reset).count();
     if next_rank > last {
         return Some(None);
     }
@@ -394,10 +403,10 @@ enum ResumedVisits {
     After(usize),
 }
 
-// Use the observed roll builder's producer and first resetting actor. Commit
-// order suggests a placement; the final execution check establishes legality.
-fn resumed_visits(
-    records: &[tap::TapEvent],
+// The first resetting actor's observations suggest a placement. The final
+// execution check establishes legality.
+fn resumed_visits<'r>(
+    records: impl Iterator<Item = &'r tap::TapEvent> + Clone,
     session: u32,
     key: u16,
     body: Region,
@@ -406,13 +415,13 @@ fn resumed_visits(
     let reset =
         |row: &tap::TapEvent| row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(key);
     let first = records
-        .iter()
+        .clone()
         .find(|row| row.arg0() == session && reset(row))?;
     let actor = first.causal_key() >> 8;
     let mut crossed = false;
     let mut visits = 0;
     for row in records
-        .iter()
+        .clone()
         .filter(|row| row.arg0() == session && row.causal_key() >> 8 == actor)
     {
         if matches!(row.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
@@ -437,22 +446,26 @@ fn resumed_visits(
             && (region.start..region.end).contains(&usize::from(row.arg1() as u16))
     };
     let at = records
-        .iter()
+        .clone()
         .position(|row| committed_in(row, continuation))?;
-    let peer = records[at].causal_key() >> 8;
-    if !records[..at]
-        .iter()
+    let peer = records.clone().nth(at)?.causal_key() >> 8;
+    if !records
+        .clone()
+        .take(at)
         .any(|row| row.causal_key() >> 8 == peer && committed_in(row, body))
     {
         return None;
     }
-    let resets = |slice: &[tap::TapEvent], who| {
-        slice
-            .iter()
-            .filter(|row| row.arg0() == session && row.causal_key() >> 8 == who && reset(row))
-            .count()
+    let reset_by = |who| {
+        move |row: &&tap::TapEvent| {
+            row.arg0() == session && row.causal_key() >> 8 == who && reset(row)
+        }
     };
-    let later = resets(records, actor).saturating_sub(resets(&records[..at], peer));
+    let prior_peer = records.clone().take(at).filter(reset_by(peer)).count();
+    let later = records
+        .filter(reset_by(actor))
+        .count()
+        .saturating_sub(prior_peer);
     (later != 0).then_some(ResumedVisits::After(later))
 }
 

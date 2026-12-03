@@ -436,8 +436,8 @@ borrows those outputs and the retained proof and actor workspace.
 The first candidate uses observed commit counts to guide repeated bodies.
 Retained visits use entry observations from actors participating in both bodies
 to suggest their position among continuation visits. Different senders can begin
-in one order while a shared receiver consumes their frames in the other. Only
-the same actor's observations within one producer supply an order preference;
+in one order while a shared receiver consumes their frames in the other. For
+the count-based candidate, the preference comes from one actor in one producer;
 missing or conflicting hints preserve the source preference. Ordinals do not
 order different producers. The source, actor, ownership and
 execution checks still decide whether any proposed tree is acceptable.
@@ -445,10 +445,10 @@ An actor's later body may begin before an incoming continuation and finish
 afterwards. The initial candidate preserves that overlap with the existing
 alongside derivation, including for nested rolls. If one actor revisits the
 body while a peer continues from an earlier visit, the observed candidate can
-place the surplus visits after the continuation. A single producer supplies
-the visit counts. Independent participants can still commit in either order:
-the final execution check verifies the recorded order against the selected
-source occurrences.
+place the surplus visits after the continuation. It uses the supplied observer
+arrival order to count and place visits across any number of complete producer
+captures. The final execution check verifies the proposed order against the
+selected source occurrences, producer order and communication constraints.
 Opposite route arms add their visit demands; sequential and parallel children
 share visits, while nested rolls account for their own repetitions.
 Nested roll counts are not divided by enclosing visits that selected another

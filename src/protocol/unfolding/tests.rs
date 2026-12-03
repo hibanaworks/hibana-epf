@@ -33,24 +33,34 @@ fn observed_seed_gives_nested_rolls_their_own_visit_counts() {
     };
     let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
     let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
-    for (resets, expected) in [
-        ([inner, outer], [0, 0, 1, 0, 1, 2]),
-        ([outer, inner], [0, 1, 0, 0, 1, 2]),
+    for (resets, expected, separate_producers) in [
+        ([inner, outer], [0, 0, 1, 0, 1, 2], false),
+        ([outer, inner], [0, 1, 0, 0, 1, 2], false),
+        ([inner, outer], [0, 0, 1, 0, 1, 2], true),
+        ([outer, inner], [0, 1, 0, 0, 1, 2], true),
     ] {
         let observations = core::array::from_fn::<_, 2, _>(|i| {
             let mut bytes = [0; 16];
-            bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            let ordinal = if separate_producers { 0 } else { i as u32 };
+            bytes[..4].copy_from_slice(&ordinal.to_be_bytes());
             bytes[4..6].copy_from_slice(&tap::SCOPE_REENTRY.to_be_bytes());
             bytes[8..12].copy_from_slice(&17u32.to_be_bytes());
             bytes[12..14].copy_from_slice(&resets[i].to_be_bytes());
             TapEvent::from(bytes)
         });
-        let captures = [crate::Capture::new(&observations, Some(2)).unwrap()];
+        let captures = if separate_producers {
+            observations
+                .each_ref()
+                .map(|record| crate::Capture::new(core::slice::from_ref(record), Some(1)).unwrap())
+                .to_vec()
+        } else {
+            vec![crate::Capture::new(&observations, Some(2)).unwrap()]
+        };
         let mut steps = [Unfold::Source; 32];
         let mut workspace = [0; 8 * 32];
         let size = generate::observed_seed(
             protocol,
-            &captures,
+            (&captures, observations.iter()),
             17,
             &mut steps,
             &mut workspace,
@@ -118,7 +128,7 @@ fn observed_roll_visits_cross_a_partly_completed_continuation() {
     let mut proof = [0; 5 * 32];
     let size = generate::observed_seed(
         protocol,
-        &captures,
+        (&captures, captures[0].records().iter()),
         1,
         &mut steps,
         &mut [0; 8 * 32],
@@ -215,7 +225,7 @@ fn the_same_actor_alternates_two_adjacent_rolls() {
         let mut proof = [0; 5 * 48];
         let count = generate::observed_seed(
             protocol,
-            &captures,
+            (&captures, captures[0].records().iter()),
             1,
             &mut steps,
             &mut [0; 8 * 48],
@@ -278,7 +288,7 @@ fn earlier_visits_stay_before_an_already_resumed_continuation() {
     let mut proof = [0; 5 * 32];
     let size = generate::observed_seed(
         protocol,
-        &captures,
+        (&captures, captures[0].records().iter()),
         1,
         &mut steps,
         &mut [0; 8 * 32],
@@ -332,7 +342,7 @@ fn nested_left_roll_resumes_after_the_enclosing_continuation() {
     let mut proof = [0; 5 * 24];
     let size = generate::observed_seed(
         protocol,
-        &captures,
+        (&captures, captures[0].records().iter()),
         1,
         &mut steps,
         &mut [0; 8 * 24],
@@ -398,7 +408,7 @@ fn one_actor_revisits_the_roll_while_its_peer_finishes_the_continuation() {
         let mut proof = [0; 5 * 32];
         let size = generate::observed_seed(
             protocol,
-            &captures,
+            (&captures, captures[0].records().iter()),
             1,
             &mut steps,
             &mut [0; 8 * 32],
