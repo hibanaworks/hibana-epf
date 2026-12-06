@@ -222,6 +222,137 @@ fn completed_roll_receipts_allow_a_late_incoming_continuation_but_not_a_new_send
 }
 
 #[test]
+fn a_nested_after_visit_preserves_a_completed_actors_older_receipt() {
+    let inner = g::seq(
+        g::send::<0, 1, g::Msg<1, ()>>().roll(),
+        g::send::<2, 3, g::Msg<2, ()>>(),
+    )
+    .roll();
+    let global = g::seq(inner, g::send::<2, 1, g::Msg<3, ()>>());
+    let snapshot: Vec<_> = tap::projected(&project::<1>(&global)).collect();
+    let mut protocol_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut protocol_storage).unwrap();
+    let retained = snapshot
+        .iter()
+        .find(|row| {
+            row.id() == tap::PROJECTED_SCOPE
+                && row.causal_key() >> 13 == 1
+                && protocol
+                    .scope(row.causal_key())
+                    .is_some_and(|scope| scope.end == 1)
+        })
+        .unwrap()
+        .causal_key();
+    let steps = [
+        Unfold::Source,
+        Unfold::Source,
+        Unfold::Sequence([0, 1]),
+        Unfold::Source,
+        Unfold::After {
+            retained,
+            earlier: 2,
+            next: 3,
+        },
+        Unfold::Once(4),
+        Unfold::Source,
+        Unfold::Sequence([5, 6]),
+    ];
+    let mut proof = vec![0; Protocol::unfolding_workspace_len(&steps)];
+    let source = protocol.unfolding(&steps, &mut proof).unwrap();
+    assert!(source.has_earlier_visits());
+    let mut storage = vec![0; source.path_workspace_len().unwrap()];
+    let path = source.select(&[], &mut storage).unwrap();
+    use SourcePoint::{Accepted as A, Received as R, Sent as S};
+    let mut history = vec![A(0), S(0), A(1), S(1), R(1), A(2), S(2), A(3), S(3)];
+    assert!(!path.completed_incoming_visit(2, 3, 1, |point| history.contains(&point)));
+    history.insert(2, R(0));
+    assert!(!path.completed_incoming_visit(2, 3, 2, |point| history.contains(&point)));
+    assert!(path.completed_incoming_visit(2, 3, 1, |point| history.contains(&point)));
+    let mut query = vec![0; path.query_workspace_len().unwrap()];
+    assert!(path.query_from_word(history.iter().copied(), (R(3), 1), &mut query));
+    history.push(R(3));
+    path.check_word(&history).unwrap();
+}
+
+#[test]
+fn a_reply_uses_the_received_continuation_until_its_actor_reenters() {
+    let body = g::seq(
+        g::send::<0, 0, g::Msg<1, ()>>(),
+        g::seq(
+            g::send::<0, 1, g::Msg<2, ()>>(),
+            g::send::<1, 0, g::Msg<3, ()>>(),
+        ),
+    );
+    let inner = g::seq(body.roll(), g::send::<2, 2, g::Msg<4, ()>>()).roll();
+    let global = g::seq(
+        inner,
+        g::seq(
+            g::send::<2, 1, g::Msg<5, ()>>(),
+            g::send::<1, 3, g::Msg<6, ()>>(),
+        ),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<1>(&global)).collect();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+    let retained = snapshot
+        .iter()
+        .find(|row| {
+            row.id() == tap::PROJECTED_SCOPE
+                && row.causal_key() >> 13 == 1
+                && protocol
+                    .scope(row.causal_key())
+                    .is_some_and(|scope| scope.end == 3)
+        })
+        .unwrap()
+        .causal_key();
+    let steps = [
+        Unfold::Source,
+        Unfold::Source,
+        Unfold::Sequence([0, 1]),
+        Unfold::Source,
+        Unfold::After {
+            retained,
+            earlier: 2,
+            next: 3,
+        },
+        Unfold::Once(4),
+        Unfold::Source,
+        Unfold::Sequence([5, 6]),
+    ];
+    let mut proof = vec![0; Protocol::unfolding_workspace_len(&steps)];
+    let source = protocol.unfolding(&steps, &mut proof).unwrap();
+    let mut workspace = vec![0; source.path_workspace_len().unwrap()];
+    let path = source.select(&[], &mut workspace).unwrap();
+    use SourcePoint::{Accepted as A, Local as L, Received as R, Sent as S};
+    let before_close = [L(0), A(1), S(1), R(1), A(2), S(2), R(2), L(3), L(4)];
+    let mut query = vec![0; path.query_workspace_len().unwrap()];
+    for entering in [false, true] {
+        let mut history = before_close.to_vec();
+        if entering {
+            history.extend([A(5), S(5), R(5)]);
+        }
+        history.extend([A(7), S(7)]);
+        assert!(!path.query_from_word(history.iter().copied(), (A(8), 1), &mut query));
+        history.push(R(7));
+        path.check_word(&history).unwrap();
+        assert_eq!(
+            path.query_from_word(history.iter().copied(), (A(8), 1), &mut query),
+            !entering,
+        );
+        if entering {
+            history.push(A(8));
+            assert!(matches!(
+                path.check_word(&history),
+                Err(WordError::Predecessor { prior: S(6), .. })
+            ));
+        } else {
+            history.extend([A(8), S(8), R(8)]);
+            path.check_word(&history).unwrap();
+        }
+    }
+}
+
+#[test]
 fn completion_credit_cannot_cross_an_enclosing_visit() {
     let global = g::seq(
         g::send::<1, 0, g::Msg<1, ()>>().roll(),

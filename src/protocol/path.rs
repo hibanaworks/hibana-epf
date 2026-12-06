@@ -55,6 +55,10 @@ pub struct SourcePath<'p, 'u, 'w> {
     pub(super) index: &'w [usize],
 }
 
+// The binary index keeps layout-only cuts separate from source sequences
+// and the ordinary range of encoded route tags.
+pub(super) const LAYOUT_CUT: usize = usize::MAX;
+
 impl<'p, 'u> Unfolded<'p, 'u> {
     /// Caller-owned actor rows, immutable binary index and selection scratch.
     pub fn path_workspace_len(&self) -> Result<usize, PathError> {
@@ -106,7 +110,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                 .any(|prior| prior.span == choice.span)
                 || !matches!(
                     self.indexed_parts(choice.span, parts),
-                    Some((NodeKind::Choice(_), _))
+                    Some((NodeKind::Choice(..), _))
                 )
             {
                 return Err(PathError::Choice { index });
@@ -231,8 +235,11 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                         owners[resource] = receiver;
                     }
                 }
-                NodeKind::Choice(scope) => {
+                NodeKind::Choice(scope, fixed) => {
                     let right = choose(span, scope, split)?;
+                    if fixed.is_some_and(|arm| arm != right) {
+                        return Err(PathError::Choice { index: span[0] });
+                    }
                     let ordinal = records[layout.choices.clone()]
                         .iter()
                         .position(|row| row.causal_key() == scope)
@@ -245,13 +252,15 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                     });
                     depth += 2;
                 }
-                NodeKind::Sequence | NodeKind::Parallel => {
+                NodeKind::Sequence | NodeKind::Parallel | NodeKind::LayoutCut => {
                     stack[depth..depth + 4].copy_from_slice(&[split, span[1], span[0], split]);
                     depth += 4;
                 }
             }
         }
-        if let Some((first, second)) = self.independent_conflict(actors, order, last) {
+        if self.has_independent_visits()
+            && let Some((first, second)) = self.independent_conflict(actors, order, last)
+        {
             return Err(PathError::ParallelActor { first, second });
         }
         for transfer in 0..count {
@@ -337,11 +346,15 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                 NodeKind::Message => continue,
                 NodeKind::Sequence => 0,
                 NodeKind::Parallel => 1,
-                NodeKind::Choice(scope) => usize::from(scope) + 2,
+                NodeKind::LayoutCut => LAYOUT_CUT,
+                NodeKind::Choice(scope, fixed) => {
+                    let arm = fixed.map_or(0, |right| 1 + usize::from(right));
+                    (usize::from(scope) << 2 | arm) + 2
+                }
             };
             let node = split - 1;
             parts[3 * node..3 * node + 3].copy_from_slice(&[parent, span[1], tag]);
-            if let NodeKind::Choice(scope) = kind {
+            if let NodeKind::Choice(scope, _) = kind {
                 routes[4 * used_routes..4 * used_routes + 4].copy_from_slice(&[
                     usize::from(scope),
                     span[0],
@@ -449,7 +462,17 @@ impl<'p, 'u> Unfolded<'p, 'u> {
             match row[2] {
                 0 => NodeKind::Sequence,
                 1 => NodeKind::Parallel,
-                scope => NodeKind::Choice((scope - 2) as u16),
+                LAYOUT_CUT => NodeKind::LayoutCut,
+                tag => {
+                    let encoded = tag - 2;
+                    let fixed = match encoded & 3 {
+                        0 => None,
+                        1 => Some(false),
+                        2 => Some(true),
+                        _ => return None,
+                    };
+                    NodeKind::Choice((encoded >> 2) as u16, fixed)
+                }
             },
             node + 1,
             row[1],
@@ -539,23 +562,7 @@ impl SourcePath<'_, '_, '_> {
             }
             let mut result = Ok(());
             source.contexts(event, |proof, base, local| {
-                let body = match source.step(proof) {
-                    Unfold::After { earlier, .. } if local >= source.count(earlier) => {
-                        Some(source.count(earlier))
-                    }
-                    Unfold::Alongside { next, focus, .. } | Unfold::Before { next, focus, .. } => {
-                        let start = focus[0];
-                        if start <= local && local - start < source.count(next) {
-                            source
-                                .copy_range(next, local - start)
-                                .map(|copy| start + copy[0])
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let Some(body) = body else {
+                let Some(body) = source.resumed_body(proof, local) else {
                     return true;
                 };
                 let occurrence = |position| order[source.leaf_position(proof, base, position)];
@@ -653,7 +660,7 @@ impl SourcePath<'_, '_, '_> {
         (origins[event] == origin).then_some(event)
     }
 
-    /// The concrete visit containing this event, including unselected arms.
+    /// The concrete visit containing this original route event.
     pub(super) fn route_at(&self, event: usize, scope: u16) -> Option<([usize; 2], bool)> {
         let count = self.source.event_count();
         if event >= count || count < 2 {
@@ -661,10 +668,20 @@ impl SourcePath<'_, '_, '_> {
         }
         let offset = Layout::binary_words(count).unwrap() + 3 * count;
         let rows = &self.index[offset + 1..].as_chunks::<4>().0[..self.index[offset]];
-        let scope = usize::from(scope);
-        let next = rows.partition_point(|row| row[0] < scope || row[0] == scope && row[1] <= event);
+        let key = usize::from(scope);
+        let next = rows.partition_point(|row| row[0] < key || row[0] == key && row[1] <= event);
         let row = rows.get(next.checked_sub(1)?)?;
-        (row[0] == scope && event < row[2]).then_some(([row[1], row[2]], event > row[3]))
+        if row[0] != key || event >= row[2] {
+            return None;
+        }
+        // A retained visit can be inserted within the expanded arm while its
+        // original events still belong to a different part of the source.
+        // Such events cannot supply observations or knowledge of this choice.
+        let bounds = self.source.protocol().scope(scope)?;
+        let origin = u32::from(self.origin(event)?);
+        let right = event > row[3];
+        ((bounds.start..bounds.end).contains(&origin) && (origin >= bounds.split?) == right)
+            .then_some(([row[1], row[2]], right))
     }
 }
 

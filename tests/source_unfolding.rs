@@ -63,6 +63,268 @@ fn compiled_scope_nesting_preserves_sequence_parallel_and_choice() {
     );
 }
 
+#[test]
+fn the_two_parallel_arms_keep_their_prefixes_before_a_resumed_visit() {
+    use hibana_epf::SourcePoint::Local;
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::par(
+            g::seq(
+                g::send::<7, 7, g::Msg<2, ()>>(),
+                g::send::<7, 7, g::Msg<3, ()>>(),
+            ),
+            g::seq(
+                g::send::<7, 7, g::Msg<4, ()>>(),
+                g::send::<7, 7, g::Msg<5, ()>>(),
+            ),
+        ),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<7>(&global)).collect();
+    let retained = snapshot
+        .iter()
+        .find(|row| row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1)
+        .unwrap()
+        .causal_key();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+    let mut steps = [
+        Unfold::Source,
+        Unfold::Source,
+        Unfold::Once(1),
+        Unfold::Between {
+            earlier: 0,
+            resume: Some((retained, 2)),
+            branches: [1, 3, 5],
+            through: [2, 4],
+        },
+    ];
+    let expected = [0, 1, 3, 0, 2, 4];
+    let edges = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (0, 5),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (3, 4),
+        (3, 5),
+    ];
+    check(&snapshot, &steps, (&expected, &edges));
+    let mut proof = [0; 20];
+    let unfolded = protocol.unfolding(&steps, &mut proof).unwrap();
+    let mut scratch = vec![0; unfolded.path_workspace_len().unwrap()];
+    let path = unfolded.select(&[], &mut scratch).unwrap();
+    for history in [[0, 1, 2, 3, 4, 5], [0, 2, 1, 3, 5, 4]] {
+        path.check_word(&history.map(Local)).unwrap();
+    }
+    assert!(path.check_word(&[0, 1, 3, 2, 4, 5].map(Local)).is_err());
+    assert!(path.check_word(&[0, 1, 2, 4, 3, 5].map(Local)).is_err());
+
+    steps[3] = Unfold::Between {
+        earlier: 0,
+        resume: Some((retained, 2)),
+        branches: [1, 2, 5],
+        through: [2, 4],
+    };
+    assert!(matches!(
+        protocol.unfolding(&steps, &mut proof),
+        Err(UnfoldingError::Step { index: 3 })
+    ));
+}
+
+#[test]
+fn an_enclosing_cut_keeps_the_sequence_prefix_before_an_inner_cut() {
+    use hibana_epf::SourcePoint::Local;
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::par(
+            g::seq(
+                g::send::<7, 7, g::Msg<2, ()>>(),
+                g::par(
+                    g::seq(
+                        g::send::<7, 7, g::Msg<3, ()>>(),
+                        g::send::<7, 7, g::Msg<4, ()>>(),
+                    ),
+                    g::seq(
+                        g::send::<7, 7, g::Msg<5, ()>>(),
+                        g::send::<7, 7, g::Msg<6, ()>>(),
+                    ),
+                ),
+            ),
+            g::seq(
+                g::send::<7, 7, g::Msg<7, ()>>(),
+                g::send::<7, 7, g::Msg<8, ()>>(),
+            ),
+        ),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<7>(&global)).collect();
+    let retained = snapshot
+        .iter()
+        .find(|row| row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1)
+        .unwrap()
+        .causal_key();
+    let steps = [
+        Unfold::Source,
+        Unfold::Between {
+            earlier: 0,
+            resume: None,
+            branches: [2, 4, 6],
+            through: [3, 5],
+        },
+        Unfold::Source,
+        Unfold::Once(2),
+        Unfold::Between {
+            earlier: 1,
+            resume: Some((retained, 3)),
+            branches: [1, 6, 8],
+            through: [4, 7],
+        },
+    ];
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let mut workspace = vec![0; Protocol::unfolding_workspace_len(&steps)];
+    let aligned = protocol.unfolding(&steps[..2], &mut workspace).unwrap();
+    let mut selection = vec![0; aligned.path_workspace_len().unwrap()];
+    let selected = aligned.select(&[], &mut selection).unwrap();
+    assert!(aligned.before(2, 4));
+    assert!(!aligned.before(3, 4));
+    selected
+        .check_word(&[0, 1, 2, 4, 3, 5, 6, 7].map(Local))
+        .unwrap();
+    assert!(
+        selected
+            .check_word(&[0, 1, 4, 2, 3, 5, 6, 7].map(Local))
+            .is_err()
+    );
+
+    let source = protocol.unfolding(&steps, &mut workspace).unwrap();
+    assert_eq!(
+        (0..9)
+            .map(|event| source.origin(event).unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 4, 6, 0, 3, 5, 7]
+    );
+    let mut selection = vec![0; source.path_workspace_len().unwrap()];
+    let selected = source.select(&[], &mut selection).unwrap();
+    selected
+        .check_word(&[0, 1, 4, 3, 2, 5, 7, 6, 8].map(Local))
+        .unwrap();
+    assert!(
+        selected
+            .check_word(&[0, 2, 1, 3, 4, 5, 7, 6, 8].map(Local))
+            .is_err()
+    );
+    assert!(
+        selected
+            .check_word(&[0, 1, 4, 3, 5, 2, 7, 6, 8].map(Local))
+            .is_err()
+    );
+}
+
+#[test]
+fn selected_route_and_parallel_sibling_straddle_a_resumed_visit() {
+    use hibana_epf::{PathError, RouteChoice, SourcePoint::Local};
+
+    let global = g::seq(
+        g::send::<7, 7, g::Msg<1, ()>>().roll(),
+        g::par(
+            g::seq(
+                g::send::<7, 7, g::Msg<2, ()>>(),
+                g::send::<7, 7, g::Msg<3, ()>>(),
+            ),
+            g::route(
+                g::seq(
+                    g::send::<7, 7, g::Msg<4, ()>>(),
+                    g::send::<7, 7, g::Msg<5, ()>>(),
+                ),
+                g::send::<7, 7, g::Msg<6, ()>>(),
+            ),
+        ),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<7>(&global)).collect();
+    let scope = |kind| {
+        snapshot
+            .iter()
+            .find(|row| row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == kind)
+            .unwrap()
+            .causal_key()
+    };
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let steps = [
+        Unfold::Source,
+        Unfold::LiftChoice {
+            earlier: 0,
+            parent: [1, 3, 6],
+            choice_split: 5,
+            scope: scope(0),
+            choice_on_right: true,
+            right: false,
+        },
+        Unfold::Source,
+        Unfold::Once(2),
+        Unfold::Between {
+            earlier: 1,
+            resume: Some((scope(1), 3)),
+            branches: [1, 3, 5],
+            through: [2, 4],
+        },
+    ];
+    let mut workspace = vec![0; Protocol::unfolding_workspace_len(&steps)];
+    let unfolded = protocol.unfolding(&steps, &mut workspace).unwrap();
+    assert_eq!(
+        (0..7)
+            .map(|event| unfolded.origin(event).unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 3, 0, 2, 4, 5]
+    );
+    let mut selection = vec![0; unfolded.path_workspace_len().unwrap()];
+    let mut choice = RouteChoice {
+        span: [1, 7],
+        right: false,
+    };
+    let path = unfolded.select(&[choice], &mut selection).unwrap();
+    for events in [[0, 1, 2, 3, 4, 5], [0, 2, 1, 3, 5, 4]] {
+        path.check_word(&events.map(Local)).unwrap();
+    }
+    assert!(path.check_word(&[0, 1, 3, 2, 4, 5].map(Local)).is_err());
+    choice.right = true;
+    assert!(matches!(
+        unfolded.select(&[choice], &mut selection),
+        Err(PathError::Choice { .. })
+    ));
+
+    let right = [
+        Unfold::Source,
+        Unfold::LiftChoice {
+            earlier: 0,
+            parent: [1, 3, 6],
+            choice_split: 5,
+            scope: scope(0),
+            choice_on_right: true,
+            right: true,
+        },
+    ];
+    let lifted = protocol.unfolding(&right, &mut workspace).unwrap();
+    assert_eq!(
+        (0..6)
+            .map(|event| lifted.origin(event).unwrap())
+            .collect::<Vec<_>>(),
+        [0, 3, 4, 1, 2, 5]
+    );
+    choice.span = [1, 6];
+    let path = lifted.select(&[choice], &mut selection).unwrap();
+    path.check_word(&[0, 3, 5, 4].map(Local)).unwrap();
+    assert!(path.check_word(&[0, 4, 5, 3].map(Local)).is_err());
+}
+
 #[cfg(not(miri))]
 #[test]
 fn original_scope_identity_distinguishes_nested_rolls_with_equal_event_bounds() {

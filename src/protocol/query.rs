@@ -26,8 +26,10 @@ impl SourcePath<'_, '_, '_> {
     ) -> Option<usize> {
         let count = self.unfolding().event_count();
         let event = point.event();
+        let source = self.unfolding();
         if (matches!(point, SourcePoint::Sent(_))
-            || matches!(point, SourcePoint::Received(_)) && self.unfolding().has_repeated_visits())
+            || matches!(point, SourcePoint::Received(_)) && source.has_earlier_visits()
+            || matches!(point, SourcePoint::Accepted(_)) && source.has_suffix_resumptions())
             || count < 2
             || event >= count
         {
@@ -131,7 +133,12 @@ impl SourcePath<'_, '_, '_> {
                         }
                     }
                     match self.unfolding().indexed_parts(span, self.index) {
-                        Some((NodeKind::Sequence | NodeKind::Parallel, split)) => span[0] = split,
+                        Some((
+                            NodeKind::Sequence | NodeKind::Parallel | NodeKind::LayoutCut,
+                            split,
+                        )) => {
+                            span[0] = split;
+                        }
                         _ => break,
                     }
                 }
@@ -173,7 +180,7 @@ impl SourcePath<'_, '_, '_> {
                 && self
                     .point_binding(prior)
                     .is_some_and(|(_, binding)| binding == u32::from(actor))
-                && !self.may_credit_incoming(prior, point)
+                && !self.may_use_earlier_visit(prior, point)
                 && self.unavoidable_before(prior.event(), point.event(), |span| {
                     prefix.is_some_and(|prefix| {
                         prefix[span[0]..span[1]]
@@ -240,20 +247,26 @@ impl SourcePath<'_, '_, '_> {
         // candidate domains and source-order bits belong in query scratch;
         // copying the entire observation index into every query is redundant.
         if let Some(introduced) = introduced {
-            self.mark_source_after(introduced.event(), domains);
-            for prior in history.clone() {
-                if matches!(prior, SourcePoint::Local(_) | SourcePoint::Received(_))
-                    && prior.event() >= introduced.event()
-                    && self.point_actor(prior) == Some(actor)
-                    && !self.may_credit_incoming(introduced, prior)
-                    && self.prerequisite_ordered(history.clone(), prior, contains)(
-                        introduced,
-                        actor,
-                        domains[prior.event()] & SOURCE_ORDER != 0,
-                    )
-                {
-                    return false;
-                }
+            let contradicts = |event, ordered| {
+                [SourcePoint::Local(event), SourcePoint::Received(event)]
+                    .into_iter()
+                    .any(|prior| {
+                        contains(prior)
+                            && self.point_actor(prior) == Some(actor)
+                            && !self.may_use_earlier_visit(introduced, prior)
+                            && self.prerequisite_ordered(history.clone(), prior, contains)(
+                                introduced, actor, ordered,
+                            )
+                    })
+            };
+            // A colocated wire receive can depend on its own occurrence's
+            // publication. Other contradictions need a source-order edge.
+            if contradicts(introduced.event(), false)
+                || self
+                    .source_after(introduced.event(), prefix.len())
+                    .any(|mut range| range.any(|event| contradicts(event, true)))
+            {
+                return false;
             }
         }
         self.mark_source_before(point.event(), domains);
@@ -262,7 +275,7 @@ impl SourcePath<'_, '_, '_> {
         // from the old visit. Pruning cannot assume its completion credit is
         // unchanged; the candidate's final readiness rechecks that credit.
         let required = |prior, actor, ordered| {
-            exact(prior, actor, ordered) && !self.may_credit_incoming(prior, point)
+            exact(prior, actor, ordered) && !self.may_use_earlier_visit(prior, point)
         };
         if self.point_actor(point) == Some(actor) {
             let missing = self.missing_with(point, contains, |prior, actor| {
@@ -368,7 +381,10 @@ impl SourcePath<'_, '_, '_> {
                     depth -= 1;
                 } else if states[frame] == 0 {
                     let mut mask = 3;
-                    if matches!(kind, NodeKind::Choice(_)) {
+                    if let NodeKind::Choice(_, fixed) = kind {
+                        if let Some(right) = fixed {
+                            mask = 1 << usize::from(right);
+                        }
                         let end = if span[1] == count {
                             total
                         } else {
@@ -398,7 +414,7 @@ impl SourcePath<'_, '_, '_> {
                         }
                     }
                 } else if states[frame] & 3 == 1 {
-                    if !matches!(kind, NodeKind::Choice(_)) && !viable {
+                    if !matches!(kind, NodeKind::Choice(..)) && !viable {
                         // An impossible sequence/par child makes its sibling
                         // irrelevant. No domain from that sibling is consumed.
                         domains[split - 1] &= !3;
@@ -416,7 +432,7 @@ impl SourcePath<'_, '_, '_> {
                     }
                 } else {
                     let left = states[frame] & 16 != 0;
-                    let mask = if matches!(kind, NodeKind::Choice(_)) {
+                    let mask = if matches!(kind, NodeKind::Choice(..)) {
                         usize::from(left) | (usize::from(viable) << 1)
                     } else if left && viable {
                         3
@@ -459,7 +475,7 @@ impl SourcePath<'_, '_, '_> {
                 } else {
                     SourcePoint::Received(event)
                 };
-                if !self.may_credit_incoming(prior, point)
+                if !self.may_use_earlier_visit(prior, point)
                     && self.prerequisite(history.clone(), point, contains)(prior, actor)
                 {
                     return true;
@@ -546,7 +562,7 @@ impl SourcePath<'_, '_, '_> {
                 // an earlier visit that supplied completion credit. Preserve
                 // the actual prefix at every incoming receipt; retaining the
                 // old actors alone would not preserve that credit.
-                if !source.has_repeated_visits() {
+                if !source.has_earlier_visits() {
                     return true;
                 }
                 // The candidate no longer borrows the selection scratch.
@@ -555,12 +571,14 @@ impl SourcePath<'_, '_, '_> {
                 let seen = &mut scratch[..count];
                 seen.fill(0);
                 if history.clone().enumerate().all(|(index, committed)| {
-                    if matches!(committed, SourcePoint::Received(_))
-                        && path
-                            .missing(history.clone().take(index), committed, |prior| {
-                                seen[prior.event()] & prior.bit() != 0
-                            })
-                            .is_some()
+                    if matches!(
+                        committed,
+                        SourcePoint::Received(_) | SourcePoint::Accepted(_)
+                    ) && path
+                        .missing(history.clone().take(index), committed, |prior| {
+                            seen[prior.event()] & prior.bit() != 0
+                        })
+                        .is_some()
                     {
                         return false;
                     }

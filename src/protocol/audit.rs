@@ -1,7 +1,7 @@
 //! Construct source, route and execution witnesses from the compiled protocol.
 use super::{
-    ExecutionStorage, ExecutionWitness, InterpretationError, Layout, Protocol, RouteChoice,
-    SourcePath, Unfold, Unfolded,
+    ExecutionStorage, ExecutionWitness, InterpretationError, Layout, PathError, Protocol,
+    RouteChoice, SourcePath, Unfold, Unfolded,
     interpret::for_each_observation,
     unfolding::{NodeKind, generate::Derivations},
 };
@@ -68,12 +68,35 @@ impl<'p> Protocol<'p> {
             .ok_or(AuditError::Overflow)
     }
 
+    fn audit_route_slots(&self, layout: &Layout) -> usize {
+        self.records[layout.choices.clone()]
+            .iter()
+            .map(|choice| usize::from(choice.causal_key()) + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    // These keys are the unique route scopes checked by Protocol::new.
+    // An unfolded choice can only refer to one of them, including on reentry.
+    fn index_audit_routes(&self, layout: &Layout, routes: &mut [[usize; 2]]) {
+        for choice in &self.records[layout.choices.clone()] {
+            let key = choice.causal_key();
+            let group = self
+                .scope_index
+                .partition_point(|&index| self.records[index].causal_key() < key);
+            routes[usize::from(key)] = [group, usize::MAX];
+        }
+    }
+
     /// Eight search words and five retained words per derivation node, one
     /// actor word and three immutable locators per possible message, three per
     /// binary source boundary, four per route interval plus its count, and
-    /// reusable checking workspace and three words per possible route choice.
-    /// The search reuses checking workspace for its DFS stack, child boundaries
-    /// and one visit counter per source scope marker. Route candidates are temporary.
+    /// reusable checking workspace, three words per possible route choice and
+    /// the marker group and first observed arm preference indexed by route key.
+    /// Cut search uses six count words and the fixed commit demand uses one
+    /// word per compiled source event.
+    /// The binary child index belongs to the unfolding and survives backtracking.
+    /// The search reuses checking workspace for its DFS stack and visit counters.
     /// All capacities derive from the supplied source, captures and proof size.
     pub fn audit_workspace_len(
         &self,
@@ -101,15 +124,24 @@ impl<'p> Protocol<'p> {
             .ok_or(AuditError::Overflow)?;
         let search_stack = events
             .checked_mul(2)
-            .and_then(|n| n.checked_add(events.saturating_sub(1).checked_mul(2)?))
             .and_then(|n| n.checked_add(self.scope_index.len()))
             .ok_or(AuditError::Overflow)?;
         derivation_capacity
             .checked_mul(13)
-            .and_then(|n| n.checked_add(layout.sources.len().checked_mul(2)?))
+            .and_then(|n| {
+                n.checked_add(
+                    layout
+                        .sources
+                        .len()
+                        .checked_mul(super::unfolding::generate::CUT_WORDS_PER_SOURCE)?,
+                )
+            })
+            .and_then(|n| n.checked_add(layout.sources.len()))
             .and_then(|n| n.checked_add(events))
             .and_then(|n| n.checked_add(parts))
             .and_then(|n| n.checked_add(events.checked_mul(3)?))
+            .and_then(|n| n.checked_add(events.saturating_sub(1).checked_mul(2)?))
+            .and_then(|n| n.checked_add(2 * self.audit_route_slots(&layout)))
             .and_then(|n| n.checked_add(execution.max(search_stack)))
             .ok_or(AuditError::Overflow)
     }
@@ -146,12 +178,20 @@ impl<'p> Protocol<'p> {
             });
         }
         let layout = Layout::checked(*self);
-        let (search, rest) =
-            workspace[..required].split_at_mut(8 * capacity + 2 * layout.sources.len());
+        let (search, rest) = workspace[..required].split_at_mut(
+            8 * capacity + super::unfolding::generate::CUT_WORDS_PER_SOURCE * layout.sources.len(),
+        );
+        let (demand, rest) = rest.split_at_mut(layout.sources.len());
         let (proof, rest) = rest.split_at_mut(5 * capacity);
         let (actors, scratch) = rest.split_at_mut(events);
         let (parts, scratch) = scratch.split_at_mut(Layout::path_index_words(events).unwrap());
         let (choices, scratch) = scratch.split_at_mut(3 * events);
+        let (children, scratch) = scratch.split_at_mut(2 * events.saturating_sub(1));
+        // The first preference depends only on the compiled scope and capture.
+        // Reuse it even when backtracking reaches that scope under a new prefix.
+        let (routes, scratch) = scratch.split_at_mut(2 * self.audit_route_slots(&layout));
+        let routes = routes.as_chunks_mut::<2>().0;
+        self.index_audit_routes(&layout, routes);
         let ExecutionStorage {
             session,
             observed_producers,
@@ -166,27 +206,40 @@ impl<'p> Protocol<'p> {
                 actual: order.len(),
             }));
         }
-        // Reuse the witness's eventual order buffer for this initial guess.
-        // The independent checker still decides which interleaving is valid.
-        for_each_observation(
-            captures,
-            observed_producers,
-            &mut scratch[..captures.len()],
-            |index, id| order[index] = id,
-        )
-        .map_err(AuditError::Evidence)?;
+        required_commits(captures, session, demand, search);
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Seed {
+            ParallelCuts,
+            Observations,
+            Counts,
+        }
         let (size, selected, accepted) = 'search: {
-            for observed in [true, false] {
+            for kind in [Seed::ParallelCuts, Seed::Observations, Seed::Counts] {
+                let observed = kind != Seed::Counts;
                 let mut seed = if observed {
+                    // Interpretation can rewrite the order buffer. Reconstruct
+                    // the original producer arrivals before the next proposal.
+                    for_each_observation(
+                        captures,
+                        observed_producers,
+                        &mut scratch[..captures.len()],
+                        |index, id| order[index] = id,
+                    )
+                    .map_err(AuditError::Evidence)?;
                     let records = order
                         .iter()
                         .map(|id| &captures[id.producer].records()[id.ordinal]);
+                    let storage = if kind == Seed::ParallelCuts {
+                        &mut *search
+                    } else {
+                        &mut search[..8 * capacity]
+                    };
                     super::unfolding::generate::observed_seed(
                         *self,
                         (captures, records),
                         session,
                         &mut *unfolding,
-                        search,
+                        storage,
                         proof,
                     )
                 } else {
@@ -212,11 +265,11 @@ impl<'p> Protocol<'p> {
                     if source.event_count() > events {
                         continue;
                     }
-                    if !enough_occurrences(
-                        captures,
-                        (session, layout.sources.len()),
+                    let slack = &mut counts[..layout.sources.len()];
+                    if !occurrence_slack(
+                        demand,
                         (0..source.event_count()).map(|event| source.origin(event).unwrap()),
-                        counts,
+                        slack,
                     ) {
                         continue;
                     }
@@ -226,67 +279,88 @@ impl<'p> Protocol<'p> {
                     if source.index_source(parts, actors, scratch).is_err() {
                         continue;
                     }
+                    let binary = Layout::binary_words(source.event_count()).unwrap();
+                    let root = route_child_index(&parts[..binary], children);
+                    let origins = &parts[binary..binary + source.event_count()];
                     let mut retained = 0;
                     loop {
-                        let slack = &mut actors[..layout.sources.len()];
-                        for (slot, &[send, recv]) in slack.iter_mut().zip(counts.as_chunks::<2>().0)
-                        {
-                            *slot = send.min(recv);
-                        }
                         let candidate = route_choices(
                             source,
-                            parts,
+                            (parts, children, root),
                             choices,
-                            retained,
-                            (captures, session),
+                            (retained, retained.saturating_sub(1)),
+                            (captures, session, routes),
                             scratch,
                             slack,
                         );
                         // route_choices and select_by both visit active branches in
                         // source order. Consume the candidate once, checking each
                         // span as the independent ownership traversal reaches it.
-                        let mut chosen = 0;
-                        if let Ok(selected) = candidate
-                            && let Ok(path) = source.select_by(
-                                |span, _, _| {
-                                    let row = choices[..3 * selected]
+                        let selected = match candidate {
+                            Err(prefix) => prefix,
+                            Ok(selected) => {
+                                let mut chosen = 0;
+                                let path = source.select_by(
+                                    |span, _, _| {
+                                        let row = choices[..3 * selected]
+                                            .as_chunks::<3>()
+                                            .0
+                                            .get(chosen)
+                                            .filter(|row| row[..2] == span)
+                                            .ok_or(PathError::Choice { index: chosen })?;
+                                        chosen += 1;
+                                        Ok(row[2] & 1 != 0)
+                                    },
+                                    |_, _| true,
+                                    actors,
+                                    parts,
+                                    scratch,
+                                );
+                                match path {
+                                    Ok(path) if chosen == selected => {
+                                        match path.interpret(
+                                            captures,
+                                            ExecutionStorage {
+                                                session,
+                                                observed_producers,
+                                                order: &mut *order,
+                                                occurrences: &mut *occurrences,
+                                                acceptances: &mut *acceptances,
+                                            },
+                                            scratch,
+                                        ) {
+                                            Ok(witness) => {
+                                                break 'search (
+                                                    size,
+                                                    selected,
+                                                    witness.acceptances.len(),
+                                                );
+                                            }
+                                            Err(InterpretationError::NoInterpretation) => {}
+                                            Err(error) => return Err(AuditError::Evidence(error)),
+                                        }
+                                        selected
+                                    }
+                                    // Traversal has already resolved the failing row from
+                                    // these choices and the transfers preceding it.
+                                    Err(PathError::Binding { .. } | PathError::Owner { .. }) => {
+                                        chosen
+                                    }
+                                    // These two active leaves use the same resource and their
+                                    // structural order is fixed by the unfolding. Later choices
+                                    // can neither deactivate them nor order them.
+                                    Err(PathError::ParallelResource { second, .. }) => choices
+                                        [..3 * selected]
                                         .as_chunks::<3>()
                                         .0
-                                        .get(chosen)
-                                        .filter(|row| row[..2] == span)
-                                        .ok_or(super::PathError::Choice { index: chosen })?;
-                                    chosen += 1;
-                                    Ok(row[2] & 1 != 0)
-                                },
-                                |_, _| true,
-                                actors,
-                                parts,
-                                scratch,
-                            )
-                            && chosen == selected
-                        {
-                            match path.interpret(
-                                captures,
-                                ExecutionStorage {
-                                    session,
-                                    observed_producers,
-                                    order: &mut *order,
-                                    occurrences: &mut *occurrences,
-                                    acceptances: &mut *acceptances,
-                                },
-                                scratch,
-                            ) {
-                                Ok(witness) => {
-                                    break 'search (size, selected, witness.acceptances.len());
+                                        .partition_point(|row| row[0] <= second),
+                                    _ => selected,
                                 }
-                                Err(InterpretationError::NoInterpretation) => {}
-                                Err(error) => return Err(AuditError::Evidence(error)),
                             }
-                        }
+                        };
                         if observed {
                             break;
                         }
-                        let selected = candidate.unwrap_or_else(|failed_prefix| failed_prefix);
                         let Some(index) = choices[..3 * selected]
                             .as_chunks::<3>()
                             .0
@@ -295,6 +369,25 @@ impl<'p> Protocol<'p> {
                         else {
                             break;
                         };
+                        // The selected prefix used for backtracking may be
+                        // shorter than the decisions already applied. Refund
+                        // all of the applied suffix, including the flipped arm.
+                        let applied = candidate.unwrap_or_else(|failed| failed - 1);
+                        for &[start, end, arms] in
+                            choices[3 * index..3 * applied].as_chunks::<3>().0
+                        {
+                            let (_, split) = source
+                                .indexed_parts([start, end], parts)
+                                .expect("checked boundary");
+                            let discarded = if arms & 1 != 0 {
+                                start..split
+                            } else {
+                                split..end
+                            };
+                            for &origin in &origins[discarded] {
+                                slack[origin] += 1;
+                            }
+                        }
                         choices[3 * index + 2] ^= 1;
                         retained = index + 1;
                     }
@@ -329,20 +422,14 @@ impl<'p> Protocol<'p> {
     }
 }
 
-fn enough_occurrences(
+fn required_commits(
     captures: &[Capture<'_>],
-    (session, origins): (u32, usize),
-    available: impl Iterator<Item = u16>,
+    session: u32,
+    required: &mut [usize],
     scratch: &mut [usize],
-) -> bool {
-    // Every commit needs a distinct source point in the checked path.
-    // Each available occurrence supplies at most one commit per direction.
-    let counts = &mut scratch[..2 * origins];
-    counts.fill(0);
-    for origin in available.map(usize::from) {
-        counts[2 * origin] += 1;
-        counts[2 * origin + 1] += 1;
-    }
+) {
+    let counts = scratch[..2 * required.len()].as_chunks_mut::<2>().0;
+    counts.fill([0; 2]);
     for row in captures.iter().flat_map(|capture| capture.records()) {
         if row.arg0() != session {
             continue;
@@ -354,12 +441,30 @@ fn enough_occurrences(
         };
         // Unknown origins are diagnosed by the independent history checker,
         // just as before this necessary-count filter was indexed.
-        if let Some(count) = counts.get_mut(2 * usize::from(row.arg1() as u16) + side) {
-            let Some(remaining) = count.checked_sub(1) else {
-                return false;
-            };
-            *count = remaining;
+        if let Some(pair) = counts.get_mut(usize::from(row.arg1() as u16)) {
+            pair[side] += 1;
         }
+    }
+    for (minimum, &[sent, received]) in required.iter_mut().zip(counts.iter()) {
+        // One copy can supply one send and one receive for this origin.
+        *minimum = sent.max(received);
+    }
+}
+
+fn occurrence_slack(
+    required: &[usize],
+    available: impl Iterator<Item = u16>,
+    slack: &mut [usize],
+) -> bool {
+    slack.fill(0);
+    for origin in available.map(usize::from) {
+        slack[origin] += 1;
+    }
+    for (remaining, &minimum) in slack.iter_mut().zip(required) {
+        let Some(extra) = remaining.checked_sub(minimum) else {
+            return false;
+        };
+        *remaining = extra;
     }
     true
 }
@@ -371,25 +476,7 @@ fn read_choices(words: &[usize]) -> impl ExactSizeIterator<Item = RouteChoice> +
     })
 }
 
-fn route_choices(
-    source: Unfolded<'_, '_>,
-    parts: &[usize],
-    choices: &mut [usize],
-    retained: usize,
-    (captures, session): (&[Capture<'_>], u32),
-    stack: &mut [usize],
-    slack: &mut [usize],
-) -> Result<usize, usize> {
-    let events = source.event_count();
-    if events <= 1 {
-        return Ok(0);
-    }
-    let (boundaries, rest) = parts.split_at(Layout::binary_words(events).unwrap());
-    let origins = &rest[..events];
-    let protocol = source.protocol();
-    let (stack, tail) = stack.split_at_mut(2 * events);
-    let (visits, tail) = tail.split_at_mut(protocol.scope_index.len());
-    let children = &mut tail[..2 * (events - 1)];
+fn route_child_index(boundaries: &[usize], children: &mut [usize]) -> Option<usize> {
     // Nodes are numbered by their inorder split. Each non-leaf child has a
     // single parent; leaf children need no entry in the traversal.
     let mut root = None;
@@ -400,9 +487,30 @@ fn route_choices(
             children[2 * parent + usize::from(node > parent)] = node;
         }
     }
+    root
+}
+
+fn route_choices(
+    source: Unfolded<'_, '_>,
+    (parts, children, root): (&[usize], &[usize], Option<usize>),
+    choices: &mut [usize],
+    (retained, applied): (usize, usize),
+    (captures, session, routes): (&[Capture<'_>], u32, &mut [[usize; 2]]),
+    stack: &mut [usize],
+    slack: &mut [usize],
+) -> Result<usize, usize> {
+    let Some(root) = root else {
+        return Ok(0);
+    };
+    let events = source.event_count();
+    let (boundaries, rest) = parts.split_at(Layout::binary_words(events).unwrap());
+    let origins = &rest[..events];
+    let protocol = source.protocol();
+    let (stack, tail) = stack.split_at_mut(2 * events);
+    let visits = &mut tail[..protocol.scope_index.len()];
     visits.fill(0);
     let mut depth = 2;
-    stack[..2].copy_from_slice(&[0, root.expect("checked binary source")]);
+    stack[..2].copy_from_slice(&[0, root]);
     let mut count = 0;
     while depth != 0 {
         depth -= 2;
@@ -413,19 +521,30 @@ fn route_choices(
             .expect("checked boundary");
         let (take_left, take_right) = match kind {
             NodeKind::Message => unreachable!("binary boundary"),
-            NodeKind::Choice(key) => {
-                let group = protocol
-                    .scope_index
-                    .partition_point(|&i| protocol.records[i].causal_key() < key);
+            NodeKind::Choice(key, fixed) => {
+                let [group, first_preference] = &mut routes[usize::from(key)];
+                let group = *group;
                 let visit = visits[group];
                 visits[group] += 1;
                 // A retained choice has the same prefix as when its preference
                 // was recorded. Backtracking flips only its selected arm (bit 0).
-                let arms = if count < retained {
+                let arms = if let Some(right) = fixed {
+                    // Non-binary encoding prevents backtracking into an arm
+                    // whose original sibling is outside this representation.
+                    4 | usize::from(right)
+                } else if count < retained {
                     choices[3 * count + 2]
                 } else {
-                    let preferred =
-                        usize::from(route_preference(protocol, group, visit, captures, session));
+                    let preferred = if visit == 0 {
+                        if *first_preference == usize::MAX {
+                            *first_preference = usize::from(route_preference(
+                                protocol, group, visit, captures, session,
+                            ));
+                        }
+                        *first_preference
+                    } else {
+                        usize::from(route_preference(protocol, group, visit, captures, session))
+                    };
                     preferred << 1 | preferred
                 };
                 let right = arms & 1 != 0;
@@ -433,16 +552,23 @@ fn route_choices(
                 count += 1;
                 // This sibling is inactive in every completion of the prefix.
                 // A copy in a different visit still supplies its own budget.
-                let discarded = if right { start..split } else { split..end };
-                for &origin in &origins[discarded] {
-                    let Some(left) = slack[origin].checked_sub(1) else {
-                        return Err(count);
-                    };
-                    slack[origin] = left;
+                if count > applied {
+                    let discarded = &origins[if right { start..split } else { split..end }];
+                    for (index, &origin) in discarded.iter().enumerate() {
+                        let Some(left) = slack[origin].checked_sub(1) else {
+                            // Only the completed decisions affect the next
+                            // candidate. This decision spent a partial prefix.
+                            for &restored in &discarded[..index] {
+                                slack[restored] += 1;
+                            }
+                            return Err(count);
+                        };
+                        slack[origin] = left;
+                    }
                 }
                 (!right, right)
             }
-            NodeKind::Sequence | NodeKind::Parallel => (true, true),
+            NodeKind::Sequence | NodeKind::Parallel | NodeKind::LayoutCut => (true, true),
         };
         if take_right && end - split > 1 {
             stack[depth..depth + 2].copy_from_slice(&[split, children[2 * node + 1]]);
@@ -458,8 +584,9 @@ fn route_choices(
 
 // Search the observed arm first. This is a preference, not a reconstructed
 // distributed visit number: the opposite arm remains in the exhaustive search
-// and every completed candidate still passes check_execution. Use one
-// producer's actor stream rather than treating producer ordinals as a clock.
+// and every completed candidate still passes check_execution. Number visits
+// within one producer's actor stream. An actor that stops observing this
+// choice cannot supply a preference for a later visit seen by another actor.
 // Typed operations can establish an arm before an offer records it. Count
 // those operations once per observed enclosing reset, rather than counting
 // each message or treating a later offer as the first visit.
@@ -478,36 +605,43 @@ fn route_preference(
             && super::routes::selected(**record, key, &bounds).is_some()
     };
     for capture in captures {
-        let Some(first) = capture.records().iter().find(matches) else {
-            continue;
-        };
-        let actor = first.causal_key() >> 8;
-        let mut number = 0;
-        let mut seen = false;
-        for record in capture
-            .records()
-            .iter()
-            .filter(|record| record.arg0() == session && record.causal_key() >> 8 == actor)
-        {
-            if record.id() == tap::SCOPE_REENTRY
-                && protocol
-                    .scope((record.arg1() >> 16) as u16)
-                    .is_some_and(|outer| outer.first <= bounds.first && bounds.last <= outer.last)
-                && seen
-            {
-                number += 1;
-                seen = false;
+        let mut tried = [0u64; (u8::MAX as usize + 1) / u64::BITS as usize];
+        for first in capture.records().iter().filter(matches) {
+            let actor = first.causal_key() >> 8;
+            let word = &mut tried[usize::from(actor) / u64::BITS as usize];
+            let bit = 1u64 << (u32::from(actor) % u64::BITS);
+            if *word & bit != 0 {
+                continue;
             }
-            if record.id() != tap::SEND_POLL
-                && let Some(arm) = super::routes::selected(*record, key, &bounds)
+            *word |= bit;
+            let mut number = 0;
+            let mut seen = false;
+            for record in capture
+                .records()
+                .iter()
+                .filter(|record| record.arg0() == session && record.causal_key() >> 8 == actor)
             {
-                if number == visit {
-                    return arm == 1;
+                if record.id() == tap::SCOPE_REENTRY
+                    && protocol
+                        .scope((record.arg1() >> 16) as u16)
+                        .is_some_and(|outer| {
+                            outer.first <= bounds.first && bounds.last <= outer.last
+                        })
+                    && seen
+                {
+                    number += 1;
+                    seen = false;
                 }
-                seen = true;
+                if record.id() != tap::SEND_POLL
+                    && let Some(arm) = super::routes::selected(*record, key, &bounds)
+                {
+                    if number == visit {
+                        return arm == 1;
+                    }
+                    seen = true;
+                }
             }
         }
-        return false;
     }
     false
 }
@@ -535,6 +669,8 @@ mod tests {
         let steps = [Unfold::Source, Unfold::Once(0), Unfold::More([1, 0])];
         let mut proof = [0; 15];
         let mut scratch = [usize::MAX; 6];
+        let mut demand = [usize::MAX; 3];
+        let mut slack = [usize::MAX; 3];
         let record = |ordinal: usize, kind: u16, session: u32, origin: u32| {
             let words = [ordinal as u32, u32::from(kind) << 16, session, origin];
             let mut bytes = [0; 16];
@@ -560,31 +696,35 @@ mod tests {
                 // A commit from another session spends no budget.
                 records.push(record(records.len(), tap::ENDPOINT_SEND, 2, 0));
                 let captures = [Capture::new(&records, Some(records.len() as u32)).unwrap()];
-                let direct = (0..3u16).all(|origin| {
+                let spare = [0u16, 1, 2].map(|origin| {
                     let copies = (0..source.event_count())
                         .filter(|&event| source.origin(event) == Some(origin))
                         .count();
-                    [tap::ENDPOINT_SEND, tap::ENDPOINT_RECV]
-                        .into_iter()
-                        .all(|kind| {
+                    let [send, receive] = [tap::ENDPOINT_SEND, tap::ENDPOINT_RECV].map(|kind| {
+                        copies.checked_sub(
                             records
                                 .iter()
                                 .filter(|r| {
                                     r.id() == kind && r.arg0() == 1 && r.arg1() as u16 == origin
                                 })
-                                .count()
-                                <= copies
-                        })
+                                .count(),
+                        )
+                    });
+                    Some(send?.min(receive?))
                 });
+                let direct = spare.iter().all(Option::is_some);
+                required_commits(&captures, 1, &mut demand, &mut scratch);
                 assert_eq!(
-                    enough_occurrences(
-                        &captures,
-                        (1, 3),
+                    occurrence_slack(
+                        &demand,
                         (0..source.event_count()).map(|event| source.origin(event).unwrap()),
-                        &mut scratch,
+                        &mut slack,
                     ),
                     direct
                 );
+                if direct {
+                    assert_eq!(slack, spare.map(Option::unwrap));
+                }
             }
         }
     }
@@ -643,14 +783,20 @@ mod tests {
         source
             .index_source(&mut parts, &mut actors, &mut search)
             .unwrap();
+        let mut children = vec![0; 2 * source.event_count().saturating_sub(1)];
+        let binary = Layout::binary_words(source.event_count()).unwrap();
+        let root = route_child_index(&parts[..binary], &mut children);
+        let layout = Layout::checked(protocol);
+        let mut routes = vec![[0; 2]; protocol.audit_route_slots(&layout)];
+        protocol.index_audit_routes(&layout, &mut routes);
         let mut choices = [0; 12];
         assert_eq!(
             route_choices(
                 source,
-                &parts,
+                (&parts, &children, root),
                 &mut choices,
-                0,
-                (&captures, 1),
+                (0, 0),
+                (&captures, 1, &mut routes),
                 &mut search,
                 &mut [usize::MAX; 2]
             ),
@@ -658,6 +804,44 @@ mod tests {
         );
         assert!(read_choices(&choices).next().unwrap().right);
         assert!(!read_choices(&choices).nth(1).unwrap().right);
+
+        // The first witness leaves after visit zero. The other witness has
+        // its own entry for both visits, regardless of the capture layout.
+        for separate in [false, true] {
+            let start = u32::from(!separate);
+            let initial = [record(
+                0,
+                tap::ROUTE_ARM_SELECTION,
+                0x0803,
+                u32::from(choice) << 16,
+            )];
+            let continued = [
+                record(start, tap::ENDPOINT_SEND, 0x0701, 7 << 24),
+                record(
+                    start + 1,
+                    tap::SCOPE_REENTRY,
+                    0x0707,
+                    u32::from(reset) << 16 | 1,
+                ),
+                record(start + 2, tap::ENDPOINT_SEND, 0x0701, 7 << 24 | 1),
+            ];
+            let combined = [initial[0], continued[0], continued[1], continued[2]];
+            let captures = if separate {
+                vec![
+                    Capture::new(&initial, Some(1)).unwrap(),
+                    Capture::new(&continued, Some(3)).unwrap(),
+                ]
+            } else {
+                vec![Capture::new(&combined, Some(4)).unwrap()]
+            };
+            let group = protocol
+                .scope_index
+                .iter()
+                .position(|&index| protocol.records[index].causal_key() == choice)
+                .unwrap();
+            assert!(!route_preference(protocol, group, 0, &captures, 1));
+            assert!(route_preference(protocol, group, 1, &captures, 1));
+        }
     }
 
     #[test]
@@ -679,6 +863,12 @@ mod tests {
         source
             .index_source(&mut parts, &mut actors, &mut stack)
             .unwrap();
+        let mut children = vec![0; 2 * source.event_count().saturating_sub(1)];
+        let binary = Layout::binary_words(source.event_count()).unwrap();
+        let root = route_child_index(&parts[..binary], &mut children);
+        let layout = Layout::checked(protocol);
+        let mut routes = vec![[0; 2]; protocol.audit_route_slots(&layout)];
+        protocol.index_audit_routes(&layout, &mut routes);
         for left in 0..=2 {
             for right in 0..=2 {
                 for first in 0..=1 {
@@ -686,10 +876,10 @@ mod tests {
                         let mut choices = [0, 0, first, 0, 0, second];
                         let result = route_choices(
                             source,
-                            &parts,
+                            (&parts, &children, root),
                             &mut choices,
-                            2,
-                            (&[], 1),
+                            (2, 0),
+                            (&[], 1, &mut routes),
                             &mut stack,
                             &mut [2 - left, 2 - right],
                         );
@@ -711,17 +901,82 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_arm_refunds_its_partially_spent_occurrences() {
+        let global = g::route(
+            g::seq(
+                g::send::<7, 7, g::Msg<1, ()>>(),
+                g::send::<7, 7, g::Msg<2, ()>>(),
+            ),
+            g::send::<7, 7, g::Msg<3, ()>>(),
+        );
+        let snapshot = tap::projected(&project::<7>(&global)).collect::<std::vec::Vec<_>>();
+        let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+        let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+        let mut proof = [0; 5];
+        let source = protocol.unfolding(&[Unfold::Source], &mut proof).unwrap();
+        let events = source.event_count();
+        let mut parts = vec![0; Layout::path_index_words(events).unwrap()];
+        let mut actors = vec![0; events];
+        let mut stack = vec![0; 2 * events + protocol.scope_index.len()];
+        source
+            .index_source(&mut parts, &mut actors, &mut stack)
+            .unwrap();
+        let mut children = vec![0; 2 * (events - 1)];
+        let root = route_child_index(
+            &parts[..Layout::binary_words(events).unwrap()],
+            &mut children,
+        );
+        let layout = Layout::checked(protocol);
+        let mut routes = vec![[0; 2]; protocol.audit_route_slots(&layout)];
+        protocol.index_audit_routes(&layout, &mut routes);
+        let mut choices = [0, 0, 1];
+        let mut slack = [1, 0, 1];
+        assert_eq!(
+            route_choices(
+                source,
+                (&parts, &children, root),
+                &mut choices,
+                (1, 0),
+                (&[], 1, &mut routes),
+                &mut stack,
+                &mut slack
+            ),
+            Err(1)
+        );
+        assert_eq!(slack, [1, 0, 1]);
+
+        choices[2] ^= 1;
+        assert_eq!(
+            route_choices(
+                source,
+                (&parts, &children, root),
+                &mut choices,
+                (1, 0),
+                (&[], 1, &mut routes),
+                &mut stack,
+                &mut slack
+            ),
+            Ok(1)
+        );
+        assert_eq!(slack, [1, 0, 0]);
+    }
+
+    #[test]
     fn an_observed_arm_changes_search_order_without_removing_the_opposite_arm() {
         let global = g::route(
             g::send::<7, 7, g::Msg<1, ()>>(),
             g::send::<7, 7, g::Msg<2, ()>>(),
         );
-        let snapshot = tap::projected(&project::<7>(&global)).collect::<std::vec::Vec<_>>();
-        let key = snapshot
-            .iter()
-            .find(|r| r.id() == tap::PROJECTED_CHOICE)
-            .unwrap()
-            .causal_key();
+        let mut snapshot = tap::projected(&project::<7>(&global)).collect::<std::vec::Vec<_>>();
+        // A validated sparse route key need not be its row or marker ordinal.
+        let key = 31u16;
+        for row in &mut snapshot {
+            if matches!(row.id(), tap::PROJECTED_SCOPE | tap::PROJECTED_CHOICE) {
+                let mut bytes = <[u8; 16]>::from(*row);
+                bytes[6..8].copy_from_slice(&key.to_be_bytes());
+                *row = bytes.into();
+            }
+        }
         let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
         let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
         let steps = [Unfold::Source];
@@ -741,18 +996,25 @@ mod tests {
         source
             .index_source(&mut parts, &mut actors, &mut stack)
             .unwrap();
+        let mut children = vec![0; 2 * source.event_count().saturating_sub(1)];
+        let binary = Layout::binary_words(source.event_count()).unwrap();
+        let root = route_child_index(&parts[..binary], &mut children);
+        let layout = Layout::checked(protocol);
+        let mut routes = vec![[0; 2]; protocol.audit_route_slots(&layout)];
+        protocol.index_audit_routes(&layout, &mut routes);
         assert_eq!(
             route_choices(
                 source,
-                &parts,
+                (&parts, &children, root),
                 &mut choices,
-                0,
-                (&captures, 1),
+                (0, 0),
+                (&captures, 1, &mut routes),
                 &mut stack,
                 &mut [usize::MAX; 2]
             ),
             Ok(1)
         );
+        assert_eq!(routes[usize::from(key)][1], 1);
         let first = read_choices(&choices).next().unwrap();
         assert!(first.right);
         assert_eq!(
@@ -763,10 +1025,10 @@ mod tests {
         assert_eq!(
             route_choices(
                 source,
-                &parts,
+                (&parts, &children, root),
                 &mut choices,
-                1,
-                (&captures, 1),
+                (1, 0),
+                (&captures, 1, &mut routes),
                 &mut stack,
                 &mut [usize::MAX; 2]
             ),

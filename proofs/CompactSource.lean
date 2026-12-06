@@ -725,4 +725,503 @@ theorem after_sweep_exact (rows : List (Nat × Bool)) (lower target : Nat)
       · simp [afterSweep, boundaryOrder, inside, contains]
         exact ih row.1 (by omega)
 
+/-- A prefix cut of a continuation contains the structural predecessors of
+every event it selects. Event membership is independent on either side of
+a parallel node. -/
+def ContinuationCut (source : Source) (completed : Nat → Bool) : Prop :=
+  ∀ before after, before < source.eventCount → after < source.eventCount →
+    source.before before after = true → completed after = true → completed before = true
+
+theorem parallel_continuation_cut (left right : Source) (completed : Nat → Bool)
+    (leftClosed : ContinuationCut left completed)
+    (rightClosed : ContinuationCut right (fun event => completed (left.eventCount + event))) :
+    ContinuationCut (.par left right) completed := by
+  intro before after beforeBound afterBound edge present
+  simp only [Source.eventCount] at beforeBound afterBound
+  by_cases beforeLeft : before < left.eventCount
+  · by_cases afterLeft : after < left.eventCount
+    · exact leftClosed before after beforeLeft afterLeft
+        (by simpa [Source.before, beforeLeft, afterLeft] using edge) present
+    · simp [Source.before, beforeLeft, afterLeft, Nat.not_le.mpr beforeLeft] at edge
+  · have beforeRight : left.eventCount ≤ before := Nat.le_of_not_gt beforeLeft
+    by_cases afterLeft : after < left.eventCount
+    · simp [Source.before, beforeLeft, afterLeft, Nat.not_le.mpr afterLeft] at edge
+    · have afterRight : left.eventCount ≤ after := Nat.le_of_not_gt afterLeft
+      have kept := rightClosed (before - left.eventCount) (after - left.eventCount)
+        (by omega) (by omega)
+        (by simpa [Source.before, beforeLeft, afterLeft, beforeRight, afterRight] using edge)
+        (by simpa only [Nat.add_sub_of_le afterRight] using present)
+      simpa only [Nat.add_sub_of_le beforeRight] using kept
+
+/-- A single route decision applies to both sides of a continuation cut.
+The inactive arm contributes no occurrence to the selected prefix. -/
+theorem selected_route_continuation_cut (resolver : Option Nat) (left right : Source)
+    (chooseRight : Bool) (completed : Nat → Bool)
+    (closed : ContinuationCut (if chooseRight then right else left) completed) :
+    ContinuationCut (.route resolver left right)
+      (fun event =>
+        if event < left.eventCount then !chooseRight && completed event
+        else chooseRight && completed (event - left.eventCount)) := by
+  change ContinuationCut (.par left right) _
+  apply parallel_continuation_cut
+  · intro before after beforeBound afterBound edge present
+    cases chooseRight <;> simp [beforeBound, afterBound] at present ⊢
+    exact closed before after beforeBound afterBound edge present
+  · intro before after beforeBound afterBound edge present
+    have beforeRight : ¬ left.eventCount + before < left.eventCount := by omega
+    have afterRight : ¬ left.eventCount + after < left.eventCount := by omega
+    cases chooseRight <;> simp [beforeRight, afterRight] at present ⊢
+    exact closed before after beforeBound afterBound edge present
+
+private def restoreOmittedInterval (position width event : Nat) : Nat :=
+  if event < position then event else event + width
+
+private theorem context_focus_end_le (context : RollContext) (source : Source) :
+    context.offset + source.eventCount ≤ (context.plug source).eventCount := by
+  induction context <;>
+    simp only [RollContext.offset, RollContext.plug, Source.eventCount] at * <;> omega
+
+private theorem context_preserves_precedence_after_erasing_interval
+    (context : RollContext) (original retained : Source) (position width : Nat)
+    (inside : position ≤ retained.eventCount)
+    (size : original.eventCount = retained.eventCount + width)
+    (order : ∀ a b, a < retained.eventCount → b < retained.eventCount →
+      original.before (restoreOmittedInterval position width a)
+          (restoreOmittedInterval position width b) = retained.before a b) :
+    ∀ a b, a < (context.plug retained).eventCount → b < (context.plug retained).eventCount →
+      (context.plug original).before
+          (restoreOmittedInterval (context.offset + position) width a)
+          (restoreOmittedInterval (context.offset + position) width b) =
+        (context.plug retained).before a b := by
+  induction context with
+  | hole =>
+    simpa only [RollContext.plug, RollContext.offset, Nat.zero_add] using order
+  | roll context ih =>
+    simpa only [RollContext.plug, RollContext.offset, Source.before, Source.eventCount] using ih
+  | seqLeft context rest ih
+  | parLeft context rest ih
+  | routeLeft _ context rest ih =>
+    intro a b aBound bBound
+    simp only [RollContext.plug, RollContext.offset, Source.eventCount] at aBound bBound ⊢
+    let cut := context.offset + position
+    let map := restoreOmittedInterval cut width
+    let short := (context.plug retained).eventCount
+    let full := (context.plug original).eventCount
+    have size := context.eventCount_plug_add original retained width size
+    have within : cut ≤ short := by
+      have := context_focus_end_le context retained
+      dsimp only [cut, short]
+      omega
+    have lt_map (event : Nat) : map event < full ↔ event < short := by
+      change (if event < cut then event else event + width) < full ↔ event < short
+      change full = short + width at size
+      split <;> omega
+    have le_map (event : Nat) : full ≤ map event ↔ short ≤ event := by
+      simpa only [Nat.not_lt] using not_congr (lt_map event)
+    have suffix (event : Nat) (later : short ≤ event) : map event - full = event - short := by
+      change full = short + width at size
+      change (if event < cut then event else event + width) - full = event - short
+      simp only [if_neg (show ¬ event < cut by omega)]
+      omega
+    dsimp only [map, cut, full, short] at lt_map le_map suffix
+    simp only [Source.before, ge_iff_le, lt_map, le_map]
+    by_cases al : a < (context.plug retained).eventCount
+    all_goals by_cases bl : b < (context.plug retained).eventCount
+    · simpa [al, bl] using ih a b al bl
+    · simp_all
+    · simp_all
+    · have ap := Nat.le_of_not_gt al
+      have bp := Nat.le_of_not_gt bl
+      simp_all
+  | seqRight rest context ih
+  | parRight rest context ih
+  | routeRight _ rest context ih =>
+    intro a b aBound bBound
+    simp only [RollContext.plug, RollContext.offset, Source.eventCount] at aBound bBound ⊢
+    let cut := context.offset + position
+    let start := rest.eventCount
+    let map := restoreOmittedInterval (start + cut) width
+    have below (event : Nat) (early : event < start) : map event = event := by
+      dsimp only [map, restoreOmittedInterval]
+      exact if_pos (by omega)
+    have lt_map (event : Nat) : map event < start ↔ event < start := by
+      change (if event < start + cut then event else event + width) < start ↔ event < start
+      split <;> omega
+    have le_map (event : Nat) : start ≤ map event ↔ start ≤ event := by
+      simpa only [Nat.not_lt] using not_congr (lt_map event)
+    have suffix (event : Nat) (later : start ≤ event) :
+        map event - start = restoreOmittedInterval cut width (event - start) := by
+      change (if event < start + cut then event else event + width) - start =
+        (if event - start < cut then event - start else event - start + width)
+      split <;> split <;> omega
+    have arithmetic : start + cut = rest.eventCount + context.offset + position := by
+      dsimp only [start, cut]
+      omega
+    rw [← arithmetic]
+    dsimp only [map, start, cut] at lt_map le_map below suffix ⊢
+    simp only [Source.before, ge_iff_le, lt_map, le_map]
+    by_cases al : a < rest.eventCount
+    all_goals by_cases bl : b < rest.eventCount
+    · simp_all
+    · simp_all
+      all_goals have notLater : decide (rest.eventCount ≤ a) = false := decide_eq_false (by omega)
+      all_goals simp [notLater]
+    · simp_all
+      all_goals have notLater : decide (rest.eventCount ≤ b) = false := decide_eq_false (by omega)
+      all_goals simp [notLater]
+    · have ap := Nat.le_of_not_gt al
+      have bp := Nat.le_of_not_gt bl
+      have h := ih (a - rest.eventCount) (b - rest.eventCount) (by omega) (by omega)
+      simp_all
+
+/-- Restricting one route to its selected arm preserves the structural order
+of all retained occurrences, including every operation in the surrounding
+context. The omitted interval adds no identity to the selected ordering. -/
+theorem selected_route_preserves_enclosing_precedence
+    (context : RollContext) (resolver : Option Nat) (left right : Source)
+    (chooseRight : Bool) :
+    let retained := if chooseRight then right else left
+    let removedAt := if chooseRight then 0 else left.eventCount
+    let removedWidth := if chooseRight then left.eventCount else right.eventCount
+    ∀ a b, a < (context.plug retained).eventCount → b < (context.plug retained).eventCount →
+      (context.plug (.route resolver left right)).before
+          (restoreOmittedInterval (context.offset + removedAt) removedWidth a)
+          (restoreOmittedInterval (context.offset + removedAt) removedWidth b) =
+        (context.plug retained).before a b := by
+  cases chooseRight
+  · simp only [Bool.false_eq_true, if_false]
+    apply context_preserves_precedence_after_erasing_interval
+    · exact Nat.le_refl _
+    · rfl
+    · intro a b al bl
+      simp [Source.before, restoreOmittedInterval, al, bl]
+  · simp only [if_true]
+    apply context_preserves_precedence_after_erasing_interval
+    · exact Nat.zero_le _
+    · simp [Source.eventCount, Nat.add_comm]
+    · intro a b _ _
+      have ap : left.eventCount ≤ a + left.eventCount := by omega
+      have bp : left.eventCount ≤ b + left.eventCount := by omega
+      have an := Nat.not_lt.mpr ap
+      have bn := Nat.not_lt.mpr bp
+      simp [Source.before, restoreOmittedInterval, ap, bp, an, bn]
+
+/-- Lifting one fixed choice across an enclosing source context preserves all selected precedence. The sibling's operations
+stay in the retained arm, and the inactive arm contributes no operation. -/
+theorem lifting_selected_route_preserves_order
+    (context : RollContext) (resolver : Option Nat) (left right : Source)
+    (chooseRight : Bool) :
+    let active := context.plug (if chooseRight then right else left)
+    let lifted := if chooseRight then Source.route resolver left (context.plug right)
+                  else Source.route resolver (context.plug left) right
+    let oldAt := context.offset + (if chooseRight then 0 else left.eventCount)
+    let newAt := if chooseRight then 0 else active.eventCount
+    let width := if chooseRight then left.eventCount else right.eventCount
+    ∀ a b, a < active.eventCount → b < active.eventCount →
+      (context.plug (.route resolver left right)).before
+          (restoreOmittedInterval oldAt width a)
+          (restoreOmittedInterval oldAt width b) =
+        lifted.before (restoreOmittedInterval newAt width a)
+          (restoreOmittedInterval newAt width b) := by
+  dsimp only
+  intro a b al bl
+  rw [selected_route_preserves_enclosing_precedence context resolver left right chooseRight a b al bl]
+  cases chooseRight
+  · simpa [RollContext.offset, RollContext.plug] using
+      (selected_route_preserves_enclosing_precedence .hole resolver (context.plug left)
+      right false a b al bl).symm
+  · simpa [RollContext.offset, RollContext.plug] using
+      (selected_route_preserves_enclosing_precedence .hole resolver left
+      (context.plug right) true a b al bl).symm
+
+/-- Actor references below a route's first decision row can only visit
+earlier rows. Updating the route value therefore leaves every lookup on
+these decreasing decision chains unchanged. -/
+theorem actor_decision_prefix_is_unaffected {α : Type}
+    (first cutoff : Nat) (rest : List Nat) (scope : Nat → Nat)
+    (original lifted : Nat → α)
+    (earlier : first < cutoff)
+    (edges : adjacent (fun a b : Nat => b < a) (first :: rest))
+    (unaffected : ∀ reference, reference < cutoff → original (scope reference) = lifted (scope reference)) :
+    (first :: rest).map (fun reference => original (scope reference)) =
+      (first :: rest).map (fun reference => lifted (scope reference)) := by
+  have all := adjacent_transitive_checks_cover_every_pair
+    (fun a b : Nat => b < a) (fun _ _ _ ab bc => Nat.lt_trans bc ab) (first :: rest) edges
+  apply List.map_congr_left
+  intro reference member
+  apply unaffected
+  rcases List.mem_cons.mp member with same | later
+  · simpa [same] using earlier
+  · exact Nat.lt_trans ((List.pairwise_cons.mp all).1 reference later) earlier
+
+/-- Filtering by the same route decision before or after repartitioning
+the continuation yields exactly the same visits in the same order. -/
+theorem selection_commutes_with_continuation_partition {α : Type}
+    (selected completed : α → Bool) (word : List α) :
+    ((word.filter completed) ++ (word.filter (fun event => !completed event))).filter selected =
+      ((word.filter selected).filter completed) ++
+        ((word.filter selected).filter (fun event => !completed event)) := by
+  simp only [List.filter_append, List.filter_filter, Bool.and_comm]
+
+/-- Each occurrence provides one position for every observation kind.
+Counting the strongest requirement keeps exactly the cuts that have space
+for each kind separately. Apply it independently before and after the cut. -/
+theorem strongest_observation_bound_preserves_cut_candidates
+    (sends receives localOperations positions : Nat) :
+    max sends (max receives localOperations) ≤ positions ↔
+      sends ≤ positions ∧ receives ≤ positions ∧ localOperations ≤ positions := by
+  simp only [Nat.max_le]
+
+/-- An unfolding's spare copies can be computed from the capture once.
+The result is the same budget as subtracting the commits in each direction
+independently and keeping the smaller remainder. -/
+theorem commit_demand_preserves_occurrence_slack (copies sends receives : Nat) :
+    copies - max sends receives = min (copies - sends) (copies - receives) := by
+  omega
+
+/-- Restricting the earliest required occurrence ranks to a contiguous
+subtree subtracts the earlier ranks and clips at the subtree's count. The
+same equation counts the latest ranks by numbering from the other end. -/
+theorem occurrence_rank_window
+    (earlier count required offset : Nat) (inside : offset < count) :
+    offset < min count (required - earlier) ↔ earlier + offset < required := by
+  simp only [Nat.lt_min]
+  omega
+
+/-- A fixed visit serves one arm and each unresolved visit can fill one
+remaining requirement. The two deficits are the exact shared capacity. -/
+theorem route_visit_capacity
+    (requiredLeft requiredRight fixedLeft fixedRight openVisits : Nat) :
+    (∃ openLeft, openLeft ≤ openVisits ∧
+      requiredLeft ≤ fixedLeft + openLeft ∧
+      requiredRight ≤ fixedRight + (openVisits - openLeft)) ↔
+    (requiredLeft - fixedLeft) + (requiredRight - fixedRight) ≤ openVisits := by
+  constructor
+  · rintro ⟨openLeft, available, left, right⟩
+    omega
+  · intro enough
+    exact ⟨requiredLeft - fixedLeft, by omega, by omega, by omega⟩
+
+/-- Refund only the discarded part whose occurrences were successfully
+debited. The remaining capacity agrees with a fresh check of the prefix. -/
+theorem refunding_discarded_suffix_preserves_prefix_capacity {α : Type}
+    (origin : α → Bool) (budget : Nat) (kept discarded : List α)
+    (fits : (kept ++ discarded).countP origin ≤ budget) :
+    budget - (kept ++ discarded).countP origin + discarded.countP origin =
+      budget - kept.countP origin := by
+  simp only [List.countP_append] at fits ⊢
+  omega
+
+/-- Placing a visit between the two parts of a checked cut cannot reverse a
+dependency of the continuation. The original order within each part and the
+closed-cut condition suffice, independently of event counts and branch depth. -/
+theorem partition_at_continuation_cut_preserves_order (source : Source) (completed : Nat → Bool)
+    (word : List Nat) (closed : ContinuationCut source completed)
+    (bounded : ∀ event ∈ word, event < source.eventCount)
+    (ordered : word.Pairwise (fun a b => source.before b a = false)) :
+    ((word.filter completed) ++ (word.filter (fun event => !completed event))).Pairwise
+      (fun a b => source.before b a = false) := by
+  apply List.pairwise_append.mpr
+  refine ⟨ordered.filter _, ordered.filter _, ?_⟩
+  intro a aIn b bIn
+  obtain ⟨aIn, aEarly⟩ := List.mem_filter.mp aIn
+  obtain ⟨bIn, bLate⟩ := List.mem_filter.mp bIn
+  cases backwards : source.before b a with
+  | false => rfl
+  | true =>
+    have bEarly := closed b a (bounded b bIn) (bounded a aIn) backwards aEarly
+    simp [bEarly] at bLate
+
+/-- A partition retains exactly the original continuation occurrences. A
+visit can add its own occurrences between these parts without copying a
+continuation event or discarding one that has already run. -/
+theorem partition_at_continuation_cut_keeps_occurrences (completed : Nat → Bool) (word : List Nat) :
+    List.Perm ((word.filter completed) ++ (word.filter (fun event => !completed event))) word :=
+  List.filter_append_perm completed word
+
+/-- With a complete continuation word, the closure check is also necessary.
+A missing predecessor would lie after its successor in the partition. -/
+theorem partition_at_continuation_cut_requires_closure (source : Source) (completed : Nat → Bool)
+    (word : List Nat) (covers : ∀ event, event < source.eventCount → event ∈ word)
+    (ordered : ((word.filter completed) ++ (word.filter (fun event => !completed event))).Pairwise
+      (fun a b => source.before b a = false)) :
+    ContinuationCut source completed := by
+  intro before after beforeBound afterBound edge afterEarly
+  cases beforeCut : completed before with
+  | true => rfl
+  | false =>
+    have orderedAcross := (List.pairwise_append.mp ordered).2.2
+    have afterIn : after ∈ word.filter completed :=
+      List.mem_filter.mpr ⟨covers after afterBound, afterEarly⟩
+    have beforeIn : before ∈ word.filter (fun event => !completed event) :=
+      List.mem_filter.mpr ⟨covers before beforeBound, by simp [beforeCut]⟩
+    have notBefore := orderedAcross after afterIn before beforeIn
+    rw [edge] at notBefore
+    contradiction
+
+/-- Continuation occurrences required before a resumed visit force their
+structural predecessors into the same cut. Addresses are positions in the
+expanded continuation, so separate visits of one source event stay distinct. -/
+inductive CutRequires (source : Source) (early : Fin source.eventCount → Prop) :
+    Fin source.eventCount → Prop where
+  | observed {event} : early event → CutRequires source early event
+  | predecessor {before after} : source.before before.val after.val = true →
+      CutRequires source early after → CutRequires source early before
+
+theorem cut_requires_is_least (source : Source) (early : Fin source.eventCount → Prop)
+    (completed : Nat → Bool) (closed : ContinuationCut source completed)
+    (contains : ∀ event, early event → completed event.val = true)
+    (event : Fin source.eventCount) (needed : CutRequires source early event) :
+    completed event.val = true := by
+  induction needed with
+  | observed required => exact contains _ required
+  | @predecessor before after edge _ ih =>
+      exact closed before.val after.val before.isLt after.isLt edge ih
+
+/-- A single resumed visit can be ordered between any given early and late
+occurrences precisely when the predecessor closure of the early requirements
+does not force a late occurrence into the cut. The requirements may come from
+different parallel arms. Their extraction and the execution still need
+independent checks. -/
+theorem continuation_cut_exists_iff (source : Source)
+    (early late : Fin source.eventCount → Prop) :
+    (∃ completed, ContinuationCut source completed ∧
+      (∀ event, early event → completed event.val = true) ∧
+      (∀ event, late event → completed event.val = false)) ↔
+    (∀ event, late event → ¬ CutRequires source early event) := by
+  classical
+  constructor
+  · rintro ⟨completed, closed, includes, excludes⟩ event later needed
+    have present := cut_requires_is_least source early completed closed includes event needed
+    rw [excludes event later] at present
+    contradiction
+  · intro consistent
+    let completed := fun index =>
+      if bound : index < source.eventCount then
+        decide (CutRequires source early ⟨index, bound⟩)
+      else false
+    refine ⟨completed, ?_, ?_, ?_⟩
+    · intro before after beforeBound afterBound edge present
+      have needed : CutRequires source early ⟨after, afterBound⟩ := by
+        simpa [completed, afterBound] using present
+      simpa [completed, beforeBound] using
+        (CutRequires.predecessor edge needed : CutRequires source early ⟨before, beforeBound⟩)
+    · intro event required
+      simpa [completed, event.isLt] using CutRequires.observed required
+    · intro event later
+      simpa [completed, event.isLt] using consistent event later
+
+private theorem source_before_transitive (source : Source) (a b c : Nat)
+    (ab : source.before a b = true) (bc : source.before b c = true) :
+    source.before a c = true := by
+  induction source generalizing a b c with
+  | send _ => simp [Source.before] at ab
+  | roll _ ih => exact ih a b c ab bc
+  | seq left right leftIH rightIH
+  | par left right leftIH rightIH
+  | route _ left right leftIH rightIH =>
+      by_cases ha : a < left.eventCount <;>
+        by_cases hb : b < left.eventCount <;>
+        by_cases hc : c < left.eventCount <;>
+        simp_all [Source.before, Nat.not_le.mpr, Nat.not_lt.mpr, Nat.le_of_not_gt] <;>
+        first | exact leftIH _ _ _ ab bc | exact rightIH _ _ _ ab bc
+
+theorem cut_requires_iff_an_observed_successor (source : Source)
+    (early : Fin source.eventCount → Prop) (event : Fin source.eventCount) :
+    CutRequires source early event ↔
+      ∃ observed, early observed ∧
+        (event = observed ∨ source.before event.val observed.val = true) := by
+  constructor
+  · intro required
+    induction required with
+    | observed present => exact ⟨_, present, Or.inl rfl⟩
+    | @predecessor before after edge _ ih =>
+        obtain ⟨finish, present, same | earlier⟩ := ih
+        · subst finish
+          exact ⟨after, present, Or.inr edge⟩
+        · exact ⟨finish, present,
+            Or.inr (source_before_transitive source before.val after.val finish.val edge earlier)⟩
+  · rintro ⟨observed, present, same | edge⟩
+    · subst observed
+      exact CutRequires.observed present
+    · exact CutRequires.predecessor edge (CutRequires.observed present)
+
+/-- A finite implementation can construct the least cut directly from the
+record-backed early occurrence list. It need not enumerate partitions or
+saturate repeated predecessor steps. -/
+def occurrenceCut (source : Source) (earlier : List (Fin source.eventCount))
+    (event : Fin source.eventCount) : Bool :=
+  earlier.any (fun observed => (event == observed) || source.before event.val observed.val)
+
+theorem occurrence_cut_exact (source : Source) (earlier : List (Fin source.eventCount))
+    (event : Fin source.eventCount) :
+    occurrenceCut source earlier event = true ↔
+      CutRequires source (· ∈ earlier) event := by
+  rw [cut_requires_iff_an_observed_successor]
+  simp [occurrenceCut, List.any_eq_true]
+
+/-- Taking the first child of a source sequence never takes a right-side
+operation while leaving one of its precedents behind. -/
+theorem sequence_prefix_is_closed (first second : Source) :
+    ContinuationCut (.seq first second) (fun event => decide (event < first.eventCount)) := by
+  intro before after _ _ edge completed
+  have afterLeft := of_decide_eq_true completed
+  by_cases beforeLeft : before < first.eventCount
+  · exact decide_eq_true beforeLeft
+  · simp [Source.before, beforeLeft, afterLeft, Nat.not_le.mpr afterLeft] at edge
+
+/-- Exposing a boundary inside nested sequences preserves dependencies.
+    Parallel and route operands can remain intact on either side. -/
+theorem sequence_association_preserves_precedence (a b c : Source) (x y : Nat) :
+    (Source.seq (.seq a b) c).before x y = (Source.seq a (.seq b c)).before x y := by
+  simp only [Source.before, Source.eventCount, Nat.sub_sub]
+  grind
+
+/-- The two sequential arm prefixes used by a parallel resumption witness
+form one closed cut while remaining unordered with each other. -/
+theorem two_parallel_prefixes_form_a_cut (leftEarly leftLate rightEarly rightLate : Source) :
+    ContinuationCut (.par (.seq leftEarly leftLate) (.seq rightEarly rightLate))
+      (fun event =>
+        if event < (Source.seq leftEarly leftLate).eventCount then
+          decide (event < leftEarly.eventCount)
+        else
+          decide (event - (Source.seq leftEarly leftLate).eventCount < rightEarly.eventCount)) := by
+  apply parallel_continuation_cut
+  · intro before after beforeBound afterBound edge completed
+    simp only [beforeBound, afterBound, if_true] at completed ⊢
+    exact sequence_prefix_is_closed leftEarly leftLate before after beforeBound afterBound
+      edge completed
+  · intro before after beforeBound afterBound edge completed
+    simp only [Nat.not_lt.mpr (Nat.le_add_right _ _), if_false, Nat.add_sub_cancel_left]
+      at completed ⊢
+    exact sequence_prefix_is_closed rightEarly rightLate before after beforeBound afterBound
+      edge completed
+
+/-- Aligning nested parallel branches can take several closed cuts. Each
+partition keeps every occurrence and their original structural order. -/
+theorem composed_continuation_cuts_preserve_word (source : Source)
+    (cuts : List (Nat → Bool)) (word : List Nat)
+    (closed : ∀ cut ∈ cuts, ContinuationCut source cut)
+    (bounded : ∀ event ∈ word, event < source.eventCount)
+    (ordered : word.Pairwise (fun a b => source.before b a = false)) :
+    let result := cuts.foldl (fun current cut =>
+      current.filter cut ++ current.filter (fun event => !cut event)) word
+    List.Perm result word ∧ result.Pairwise (fun a b => source.before b a = false) := by
+  induction cuts generalizing word with
+  | nil => exact ⟨List.Perm.refl _, ordered⟩
+  | cons cut other ih =>
+      let current := word.filter cut ++ word.filter (fun event => !cut event)
+      have retained : List.Perm current word :=
+        partition_at_continuation_cut_keeps_occurrences cut word
+      have currentBounded : ∀ event ∈ current, event < source.eventCount := by
+        intro event member
+        exact bounded event (retained.mem_iff.mp member)
+      have currentOrdered : current.Pairwise (fun a b => source.before b a = false) :=
+        partition_at_continuation_cut_preserves_order source cut word
+          (closed cut (by simp)) bounded ordered
+      obtain ⟨perm, order⟩ := ih current
+        (fun step member => closed step (List.mem_cons_of_mem _ member))
+        currentBounded currentOrdered
+      exact ⟨perm.trans retained, order⟩
+
 end Hibana.Epf.CompactSource

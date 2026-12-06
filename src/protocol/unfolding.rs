@@ -47,6 +47,28 @@ pub enum Unfold {
         next: usize,
         focus: [usize; 2],
     },
+    /// Place the selected prefixes of both parallel arms before their
+    /// suffixes. Each split may follow any sequence boundary in its arm.
+    Between {
+        earlier: usize,
+        /// A retained roll and its new visit, when the cut resumes a roll.
+        /// With no visit, align parts for a wider cut and keep their original dependencies.
+        resume: Option<(u16, usize)>,
+        /// Start, split and end of the parallel subtree.
+        branches: [usize; 3],
+        /// Prefix end in each arm, in the earlier expansion's event order.
+        through: [usize; 2],
+    },
+    /// Expose a selected choice across its immediate sequence or parallel composition.
+    /// Its sibling stays in the selected arm and keeps its original order.
+    LiftChoice {
+        earlier: usize,
+        parent: [usize; 3],
+        choice_split: usize,
+        scope: u16,
+        choice_on_right: bool,
+        right: bool,
+    },
 }
 
 /// A syntactically invalid unfolding or insufficient temporary space.
@@ -107,6 +129,180 @@ fn insertion_part(event: usize, start: usize, added: usize) -> InsertPart {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParallelCut {
+    branches: [usize; 3],
+    through: [usize; 2],
+    added: usize,
+}
+
+impl ParallelCut {
+    fn prefixes(self) -> [[usize; 2]; 2] {
+        let [start, split, _] = self.branches;
+        [[start, self.through[0]], [split, self.through[1]]]
+    }
+
+    fn suffixes(self) -> [[usize; 2]; 2] {
+        let [_, split, end] = self.branches;
+        [[self.through[0], split], [self.through[1], end]]
+    }
+
+    fn resumed(self) -> [usize; 2] {
+        let [[left, left_end], [right, right_end]] = self.prefixes();
+        let start = left + (left_end - left) + (right_end - right);
+        [start, start + self.added]
+    }
+
+    fn part(self, event: usize) -> InsertPart {
+        let [start, _, end] = self.branches;
+        if event < start {
+            return InsertPart::Earlier(event);
+        }
+        let [begin, finish] = self.resumed();
+        if begin <= event && event < finish {
+            return InsertPart::Resumed(event - begin);
+        }
+        let (regions, mut position) = if event < begin {
+            (self.prefixes(), start)
+        } else {
+            (self.suffixes(), finish)
+        };
+        for [first, last] in regions {
+            let count = last - first;
+            if event < position + count {
+                return InsertPart::Earlier(first + event - position);
+            }
+            position += count;
+        }
+        debug_assert!(event >= end + self.added);
+        InsertPart::Earlier(event - self.added)
+    }
+
+    fn relocate(self, event: usize) -> usize {
+        let [start, _, end] = self.branches;
+        if event < start {
+            return event;
+        }
+        if event >= end {
+            return event + self.added;
+        }
+        for (regions, mut position) in [
+            (self.prefixes(), start),
+            (self.suffixes(), self.resumed()[1]),
+        ] {
+            for [lower, upper] in regions {
+                if (lower..upper).contains(&event) {
+                    return position + (event - lower);
+                }
+                position += upper - lower;
+            }
+        }
+        unreachable!("a checked cut partitions both arms");
+    }
+
+    fn phase(self, event: usize) -> Option<u8> {
+        let [start, _, end] = self.branches;
+        if event < start || event >= end + self.added {
+            return None;
+        }
+        let [begin, finish] = self.resumed();
+        Some(if event < begin {
+            0
+        } else if event < finish {
+            1
+        } else {
+            2
+        })
+    }
+}
+
+// The three input regions in the order used by the lifted choice. The old
+// coordinates remain authoritative for origins and roll invocations.
+#[derive(Clone, Copy)]
+struct LiftedChoice {
+    bounds: [usize; 2],
+    segments: [[usize; 2]; 3],
+    choice_split: usize,
+    active_split: usize,
+    active: [usize; 2],
+}
+
+impl LiftedChoice {
+    fn new(
+        [start, split, end]: [usize; 3],
+        mid: usize,
+        choice_on_right: bool,
+        right: bool,
+    ) -> Self {
+        let [first, last] = if choice_on_right {
+            [split, end]
+        } else {
+            [start, split]
+        };
+        let left = [first, mid];
+        let right_arm = [mid, last];
+        let sibling = if choice_on_right {
+            [start, split]
+        } else {
+            [split, end]
+        };
+        let segments = match (choice_on_right, right) {
+            (false, false) => [left, sibling, right_arm],
+            (false, true) => [left, right_arm, sibling],
+            (true, false) => [sibling, left, right_arm],
+            (true, true) => [left, sibling, right_arm],
+        };
+        let boundary = start + (segments[0][1] - segments[0][0]);
+        let next = boundary + (segments[1][1] - segments[1][0]);
+        let (choice_split, active_split, active) = if right {
+            (boundary, next, [boundary, end])
+        } else {
+            (next, boundary, [start, next])
+        };
+        Self {
+            bounds: [start, end],
+            segments,
+            choice_split,
+            active_split,
+            active,
+        }
+    }
+
+    fn original_span(self, [start, end]: [usize; 2]) -> Option<[usize; 2]> {
+        let [lower, upper] = self.bounds;
+        if end <= lower || upper <= start || (start <= lower && upper <= end) {
+            return Some([start, end]);
+        }
+        let mut at = lower;
+        for [a, b] in self.segments {
+            let next = at + (b - a);
+            if at <= start && end <= next {
+                return Some([a + (start - at), a + (end - at)]);
+            }
+            at = next;
+        }
+        None
+    }
+
+    fn original(self, event: usize) -> usize {
+        self.original_span([event, event + 1]).unwrap()[0]
+    }
+
+    fn relocate(self, event: usize) -> usize {
+        if !(self.bounds[0]..self.bounds[1]).contains(&event) {
+            return event;
+        }
+        let mut start = self.bounds[0];
+        for [first, last] in self.segments {
+            if (first..last).contains(&event) {
+                return start + (event - first);
+            }
+            start += last - first;
+        }
+        unreachable!("a lifted choice permutes the complete parent subtree")
+    }
+}
+
 impl<'p> Protocol<'p> {
     /// Words retained by a checked unfolding; independent of its visit counts.
     pub fn unfolding_workspace_len(steps: &[Unfold]) -> usize {
@@ -124,6 +320,39 @@ impl<'p> Protocol<'p> {
         steps: &'a [Unfold],
         workspace: &'w mut [usize],
     ) -> Result<Unfolded<'p, 'w>, UnfoldingError> {
+        let layout = Layout::checked(*self);
+        let source = self.unfolding_region(
+            Region {
+                start: 0,
+                end: layout.sources.len(),
+                first: 0,
+                last: layout.scopes.len(),
+                rolled: false,
+            },
+            steps,
+            workspace,
+        )?;
+        if let Some(index) = source
+            .rows
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .rposition(|row| row[0] == usize::MAX)
+        {
+            return Err(UnfoldingError::Step { index });
+        }
+        Ok(source)
+    }
+
+    // The candidate generator can check a completed subtree before it emits
+    // the enclosing step. Older sibling rows in the buffer are then unrelated
+    // to this subtree. The public entry also requires every row to be reached.
+    fn unfolding_region<'a: 'w, 'w>(
+        &self,
+        region: Region,
+        steps: &'a [Unfold],
+        workspace: &'w mut [usize],
+    ) -> Result<Unfolded<'p, 'w>, UnfoldingError> {
         let required = Self::unfolding_workspace_len(steps);
         if workspace.len() < required {
             return Err(UnfoldingError::Workspace {
@@ -137,22 +366,12 @@ impl<'p> Protocol<'p> {
         let rows = &mut workspace[..required];
         rows.fill(usize::MAX);
         let layout = Layout::checked(*self);
-        put(
-            rows,
-            steps.len() - 1,
-            Region {
-                start: 0,
-                end: layout.sources.len(),
-                first: 0,
-                last: layout.scopes.len(),
-                rolled: false,
-            },
-        );
+        put(rows, steps.len() - 1, region);
         // Every parent follows its children. Propagate the required source
         // region from the root; a shared step must have exactly one source.
         for index in (0..steps.len()).rev() {
             if rows[5 * index] == usize::MAX {
-                return Err(UnfoldingError::Step { index });
+                continue;
             }
             let expected = get(rows, index);
             let head = layout
@@ -221,6 +440,11 @@ impl<'p> Protocol<'p> {
                         earlier,
                         next,
                         ..
+                    }
+                    | Unfold::Between {
+                        resume: Some((retained, next)),
+                        earlier,
+                        ..
                     },
                     Head::Sequence([left, _]),
                 ) => {
@@ -230,10 +454,22 @@ impl<'p> Protocol<'p> {
                     assign(earlier, expected)?;
                     assign(next, source)?;
                 }
+                (
+                    Unfold::Between {
+                        resume: None,
+                        earlier,
+                        ..
+                    }
+                    | Unfold::LiftChoice { earlier, .. },
+                    _,
+                ) => assign(earlier, expected)?,
                 _ => return Err(UnfoldingError::Step { index }),
             }
         }
         for (index, step) in steps.iter().enumerate() {
+            if rows[5 * index] == usize::MAX {
+                continue;
+            }
             let count = |child| rows[5 * child + 4];
             let events = match *step {
                 Unfold::Source => {
@@ -288,6 +524,136 @@ impl<'p> Protocol<'p> {
                         .checked_add(count(next))
                         .ok_or(UnfoldingError::Overflow { index })?
                 }
+                Unfold::Between {
+                    earlier,
+                    resume,
+                    branches,
+                    through,
+                } => {
+                    let [start, split, end] = branches;
+                    let [left, right] = through;
+                    let invalid = || UnfoldingError::Step { index };
+                    let added = resume.map_or(0, |(_, next)| count(next));
+                    let total = count(earlier)
+                        .checked_add(added)
+                        .ok_or(UnfoldingError::Overflow { index })?;
+                    if !(start < split
+                        && split < end
+                        && end <= count(earlier)
+                        && start <= left
+                        && left <= split
+                        && split <= right
+                        && right <= end)
+                    {
+                        return Err(invalid());
+                    }
+                    let prior = Unfolded {
+                        protocol: *self,
+                        steps: &steps[..=earlier],
+                        rows: &rows[..5 * (earlier + 1)],
+                    };
+                    if prior.parts([start, end]) != Some((NodeKind::Parallel, split)) {
+                        return Err(invalid());
+                    }
+                    let cut = ParallelCut {
+                        branches,
+                        through,
+                        added,
+                    };
+                    if cut.resumed()[0] == start || cut.resumed()[0] == end {
+                        return Err(invalid());
+                    }
+                    for (prefix, suffix) in cut.prefixes().into_iter().zip(cut.suffixes()) {
+                        if prefix[0] != prefix[1]
+                            && suffix[0] != suffix[1]
+                            && prior.sequence_boundary_after([prefix[0], suffix[1]], prefix[1] - 1)
+                                != Some(prefix[1])
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    if resume.is_some() {
+                        let Some(Head::Sequence([_, right])) = layout.head(*self, get(rows, index))
+                        else {
+                            return Err(invalid());
+                        };
+                        if !(start..end).all(|event| {
+                            prior.origin(event).is_some_and(|origin| {
+                                (right.start..right.end).contains(&usize::from(origin))
+                            })
+                        }) {
+                            return Err(invalid());
+                        }
+                    }
+                    total
+                }
+                Unfold::LiftChoice {
+                    earlier,
+                    parent,
+                    choice_split,
+                    scope,
+                    choice_on_right,
+                    right,
+                } => {
+                    let invalid = || UnfoldingError::Step { index };
+                    let [start, split, end] = parent;
+                    let prior = Unfolded {
+                        protocol: *self,
+                        steps: &steps[..=earlier],
+                        rows: &rows[..5 * (earlier + 1)],
+                    };
+                    let Some((constructor @ (NodeKind::Sequence | NodeKind::Parallel), actual)) =
+                        prior.parts([start, end])
+                    else {
+                        return Err(invalid());
+                    };
+                    if actual != split {
+                        return Err(invalid());
+                    }
+                    let (choice, mut sibling) = if choice_on_right {
+                        ([split, end], start..split)
+                    } else {
+                        ([start, split], split..end)
+                    };
+                    let (kind, middle) = prior.parts(choice).ok_or_else(invalid)?;
+                    if middle != choice_split
+                        || !matches!(kind, NodeKind::Choice(key, fixed)
+                        if key == scope && fixed.is_none_or(|arm| arm == right))
+                    {
+                        return Err(invalid());
+                    }
+                    // Preserve the decision value seen by the sibling in the
+                    // original traversal. When the sibling comes first, its
+                    // actor references must precede this scope in the checked
+                    // decision DAG. A distinct visit cannot be lifted with it.
+                    let route = self.scope(scope).ok_or_else(invalid)?;
+                    let first_decision = if choice_on_right && !layout.bindings.is_empty() {
+                        self.records[layout.decisions.clone()]
+                            .iter()
+                            .find(|decision| decision.causal_key() == scope)
+                            .map_or(u32::MAX, |decision| decision.ts())
+                    } else {
+                        u32::MAX
+                    };
+                    if sibling.any(|event| {
+                        let origin = prior.origin(event).unwrap();
+                        if (route.start..route.end).contains(&u32::from(origin)) {
+                            return true;
+                        }
+                        if first_decision == u32::MAX {
+                            return false;
+                        }
+                        let binding = self.records[layout.bindings.start + usize::from(origin)];
+                        binding.arg0().max(binding.arg1()) >= first_decision
+                    }) {
+                        return Err(invalid());
+                    }
+                    let events = count(earlier);
+                    if constructor == NodeKind::Sequence {
+                        rows[5 * index + 2] |= LIFTED_SEQUENCE;
+                    }
+                    events
+                }
             };
             rows[5 * index + 4] = events;
         }
@@ -305,6 +671,59 @@ impl Unfolded<'_, '_> {
     }
     pub(super) fn step(&self, proof: usize) -> Unfold {
         self.steps[proof]
+    }
+
+    // Expanded coordinates of a resumed invocation and the end of the
+    // continuation subtree it was inserted into.
+    fn graft(&self, proof: usize) -> Option<(u16, usize, [usize; 2], usize)> {
+        match self.steps[proof] {
+            Unfold::Alongside {
+                retained,
+                next,
+                focus,
+                ..
+            }
+            | Unfold::Before {
+                retained,
+                next,
+                focus,
+                ..
+            } => {
+                let added = self.count(next);
+                Some((
+                    retained,
+                    next,
+                    [focus[0], focus[0] + added],
+                    focus[1] + added,
+                ))
+            }
+            Unfold::Between {
+                resume: Some((retained, next)),
+                branches,
+                through,
+                ..
+            } => {
+                let cut = ParallelCut {
+                    branches,
+                    through,
+                    added: self.count(next),
+                };
+                Some((retained, next, cut.resumed(), branches[2] + cut.added))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn resumed_body(&self, proof: usize, local: usize) -> Option<usize> {
+        if let Unfold::After { earlier, .. } = self.steps[proof] {
+            return (local >= self.count(earlier)).then_some(self.count(earlier));
+        }
+        let (_, next, [start, end], _) = self.graft(proof)?;
+        if !(start..end).contains(&local) {
+            return None;
+        }
+        self.copy_range(next, local - start)
+            .map(|copy| start + copy[0])
     }
 
     pub(super) fn reentered(&self, event: usize, key: u16) -> bool {
@@ -343,24 +762,13 @@ impl Unfolded<'_, '_> {
                 Unfold::After {
                     retained, earlier, ..
                 } if local >= self.count(earlier) && contains(retained) => resumed = true,
-                Unfold::Alongside {
-                    retained,
-                    next,
-                    focus,
-                    ..
+                _ => {
+                    resumed = self
+                        .graft(proof)
+                        .is_some_and(|(retained, _, [start, end], _)| {
+                            (start..end).contains(&local) && contains(retained)
+                        });
                 }
-                | Unfold::Before {
-                    retained,
-                    next,
-                    focus,
-                    ..
-                } => {
-                    let start = focus[0];
-                    if start <= local && local - start < self.count(next) && contains(retained) {
-                        resumed = true;
-                    }
-                }
-                _ => (),
             }
             !resumed
         });
@@ -371,6 +779,18 @@ impl Unfolded<'_, '_> {
     // invocation even when the same DAG step is reused in several visits.
     fn context_child(&self, proof: usize, event: usize) -> Option<(usize, usize, usize)> {
         match self.steps[proof] {
+            Unfold::LiftChoice {
+                earlier,
+                parent,
+                choice_split,
+                choice_on_right,
+                right,
+                ..
+            } => Some((
+                earlier,
+                0,
+                LiftedChoice::new(parent, choice_split, choice_on_right, right).original(event),
+            )),
             Unfold::Source => None,
             Unfold::Once(body) => Some((body, 0, event)),
             Unfold::Sequence([a, b])
@@ -404,6 +824,23 @@ impl Unfolded<'_, '_> {
                 InsertPart::Resumed(local) => Some((next, 0, local)),
                 InsertPart::Earlier(local) => Some((earlier, self.count(next), local)),
             },
+            Unfold::Between {
+                earlier,
+                resume,
+                branches,
+                through,
+                ..
+            } => {
+                let cut = ParallelCut {
+                    branches,
+                    through,
+                    added: resume.map_or(0, |(_, next)| self.count(next)),
+                };
+                match cut.part(event) {
+                    InsertPart::Resumed(local) => Some((resume.unwrap().1, 0, local)),
+                    InsertPart::Earlier(local) => Some((earlier, cut.added, local)),
+                }
+            }
         }
     }
 
@@ -432,7 +869,11 @@ impl Unfolded<'_, '_> {
 
     // Walk the two paths together once. Re-querying target membership from
     // the root at every prior ancestor would make this quadratic in depth.
-    fn common_context(&self, mut first: usize, mut second: usize) -> Option<(usize, usize)> {
+    pub(super) fn common_context(
+        &self,
+        mut first: usize,
+        mut second: usize,
+    ) -> Option<(usize, usize)> {
         if first >= self.event_count() || second >= self.event_count() {
             return None;
         }
@@ -519,40 +960,25 @@ impl Unfolded<'_, '_> {
         target: usize,
     ) -> Option<impl Fn(usize) -> bool + '_> {
         let (proof, base) = self.common_context(prior, target)?;
-        let Unfold::Before {
-            retained,
-            earlier,
-            next,
-            focus,
-        } = self.steps[proof]
-        else {
-            return None;
-        };
-        let added = self.count(next);
         if !matches!(
-            insertion_part(self.local_position(prior, proof, base)?, focus[0], added),
-            InsertPart::Resumed(_)
+            self.steps[proof],
+            Unfold::Before { .. } | Unfold::Between { .. }
         ) {
             return None;
         }
-        let InsertPart::Earlier(target) =
-            insertion_part(self.local_position(target, proof, base)?, focus[0], added)
-        else {
-            return None;
-        };
-        if target < focus[0] {
+        let (_, _, [start, end], _) = self.graft(proof)?;
+        if !(start..end).contains(&self.local_position(prior, proof, base)?)
+            || self.local_position(target, proof, base)? < end
+        {
             return None;
         }
         Some(move |event| {
             self.local_position(event, proof, base)
-                .is_some_and(|local| match insertion_part(local, focus[0], added) {
-                    InsertPart::Earlier(local) => self.anchor_contains(earlier, retained, local),
-                    InsertPart::Resumed(_) => false,
-                })
+                .is_some_and(|local| self.resumption_anchor_contains(proof, local))
         })
     }
 
-    // Index only More invocations whose nonempty earlier copy precedes the
+    // Index repeated visits whose nonempty earlier proof precedes the
     // event in proof-leaf order. Unary and empty children add no index rows;
     // the actual expansion bounds both the rows and the pending DFS stack.
     // This immutable data never records execution progress or grants credit.
@@ -582,7 +1008,13 @@ impl Unfolded<'_, '_> {
                         ranks[event] = rank;
                     }
                 }
-                Unfold::Once(body) => {
+                Unfold::Once(body)
+                | Unfold::Between {
+                    resume: None,
+                    earlier: body,
+                    ..
+                }
+                | Unfold::LiftChoice { earlier: body, .. } => {
                     proof = body;
                     continue;
                 }
@@ -595,8 +1027,18 @@ impl Unfolded<'_, '_> {
                         | Unfold::Independent(children) => children,
                         Unfold::After { earlier, next, .. } => [earlier, next],
                         Unfold::Alongside { earlier, next, .. }
+                        | Unfold::Between {
+                            earlier,
+                            resume: Some((_, next)),
+                            ..
+                        }
                         | Unfold::Before { earlier, next, .. } => [next, earlier],
-                        Unfold::Source | Unfold::Once(_) => unreachable!(),
+                        Unfold::Source
+                        | Unfold::Once(_)
+                        | Unfold::Between { resume: None, .. }
+                        | Unfold::LiftChoice { .. } => {
+                            unreachable!()
+                        }
                     };
                     let left = self.count(a);
                     if left == 0 {
@@ -607,7 +1049,7 @@ impl Unfolded<'_, '_> {
                         proof = a;
                         continue;
                     }
-                    let next_enclosing = if matches!(step, Unfold::More(_)) {
+                    let next_enclosing = if matches!(step, Unfold::More(_) | Unfold::After { .. }) {
                         rows[used] = [proof, base, enclosing];
                         used += 1;
                         used - 1
@@ -643,10 +1085,13 @@ impl Unfolded<'_, '_> {
             }
             let mut valid = true;
             self.contexts(event, |proof, base, local| {
-                if let Unfold::More([earlier, _]) = self.steps[proof]
-                    && self.count(earlier) != 0
-                    && local >= self.count(earlier)
-                {
+                let earlier = match self.steps[proof] {
+                    Unfold::More([earlier, _]) | Unfold::After { earlier, .. } => {
+                        self.count(earlier)
+                    }
+                    _ => 0,
+                };
+                if earlier != 0 && local >= earlier {
                     if depth == 0 {
                         valid = false;
                         return false;
@@ -669,21 +1114,39 @@ impl Unfolded<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn has_repeated_visits(&self) -> bool {
+    pub(super) fn has_earlier_visits(&self) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(
+                step,
+                Unfold::More(_)
+                    | Unfold::After { .. }
+                    | Unfold::Before { .. }
+                    | Unfold::Between {
+                        resume: Some(_),
+                        ..
+                    }
+            )
+        })
+    }
+
+    pub(super) fn has_suffix_resumptions(&self) -> bool {
         self.steps
             .iter()
-            .any(|step| matches!(step, Unfold::More(_)))
+            .any(|step| matches!(step, Unfold::After { .. }))
+    }
+
+    pub(super) fn has_independent_visits(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Unfold::Independent(_)))
     }
 
     pub(super) fn resumption_target(&self, event: usize) -> bool {
         let mut target = false;
         self.contexts(event, |proof, _, local| {
-            if let Unfold::Alongside { next, focus, .. } | Unfold::Before { next, focus, .. } =
-                self.steps[proof]
-            {
-                let added = self.count(next);
-                target = focus[0] + added <= local && local < focus[1] + added;
-            }
+            target = self
+                .graft(proof)
+                .is_some_and(|(_, _, [_, end], tail)| (end..tail).contains(&local));
             !target
         });
         target
@@ -701,82 +1164,26 @@ impl Unfolded<'_, '_> {
         {
             return false;
         }
-        let mut at = self.steps.len() - 1;
+        let mut proof = self.steps.len() - 1;
         loop {
-            match self.steps[at] {
-                Unfold::Source => return false,
-                Unfold::Once(body) => at = body,
-                Unfold::Sequence([a, b])
-                | Unfold::Parallel([a, b])
-                | Unfold::Choice([a, b])
-                | Unfold::More([a, b])
-                | Unfold::Independent([a, b])
-                | Unfold::After {
-                    earlier: a,
-                    next: b,
-                    ..
-                } => {
-                    if [prior, target, entered]
-                        .iter()
-                        .all(|&event| event < self.count(a))
-                    {
-                        at = a;
-                    } else if [prior, target, entered]
-                        .iter()
-                        .all(|&event| event >= self.count(a))
-                    {
-                        prior -= self.count(a);
-                        target -= self.count(a);
-                        entered -= self.count(a);
-                        at = b;
-                    } else {
-                        return false;
-                    }
+            if let Some((_, next, [start, end], tail)) = self.graft(proof)
+                && (start..end).contains(&prior)
+                && (start..end).contains(&entered)
+                && (end..tail).contains(&target)
+                && self
+                    .copy_range(next, prior - start)
+                    .is_some_and(|copy| self.copy_range(next, entered - start) == Some(copy))
+            {
+                return true;
+            }
+            match [prior, target, entered].map(|event| self.context_child(proof, event)) {
+                [Some((a, x, p)), Some((b, y, t)), Some((c, z, e))]
+                    if a == b && b == c && x == y && y == z =>
+                {
+                    proof = a;
+                    [prior, target, entered] = [p, t, e];
                 }
-                Unfold::Alongside {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                }
-                | Unfold::Before {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                } => {
-                    let start = focus[0];
-                    let stop = start + self.count(next);
-                    if start <= prior
-                        && prior < stop
-                        && start <= entered
-                        && entered < stop
-                        && stop <= target
-                        && target < focus[1] + self.count(next)
-                        && self.copy_range(next, prior - start).is_some_and(|copy| {
-                            self.copy_range(next, entered - start) == Some(copy)
-                        })
-                    {
-                        return true;
-                    }
-                    let locate = |event| insertion_part(event, start, self.count(next));
-                    let (child, positions) = match (locate(prior), locate(target), locate(entered))
-                    {
-                        (
-                            InsertPart::Earlier(p),
-                            InsertPart::Earlier(t),
-                            InsertPart::Earlier(e),
-                        ) => (earlier, [p, t, e]),
-                        (
-                            InsertPart::Resumed(p),
-                            InsertPart::Resumed(t),
-                            InsertPart::Resumed(e),
-                        ) => (next, [p, t, e]),
-                        _ => return false,
-                    };
-                    at = child;
-                    [prior, target, entered] = positions;
-                }
+                _ => return false,
             }
         }
     }
@@ -787,20 +1194,20 @@ impl Unfolded<'_, '_> {
                 retained, earlier, ..
             } => event < self.count(earlier) && self.anchor_contains(earlier, retained, event),
             Unfold::Alongside {
-                retained,
-                earlier,
-                next,
-                focus,
+                retained, earlier, ..
             }
             | Unfold::Before {
-                retained,
+                retained, earlier, ..
+            }
+            | Unfold::Between {
+                resume: Some((retained, _)),
                 earlier,
-                next,
-                focus,
-            } => match insertion_part(event, focus[0], self.count(next)) {
-                InsertPart::Earlier(local) => self.anchor_contains(earlier, retained, local),
-                InsertPart::Resumed(_) => false,
-            },
+                ..
+            } => self
+                .context_child(proof, event)
+                .is_some_and(|(child, _, local)| {
+                    child == earlier && self.anchor_contains(earlier, retained, local)
+                }),
             _ => false,
         }
     }
@@ -878,39 +1285,27 @@ impl Unfolded<'_, '_> {
                         at = earlier;
                     }
                 }
-                Unfold::Alongside {
-                    earlier,
-                    next,
-                    focus,
+                Unfold::Alongside { next, .. }
+                | Unfold::Before { next, .. }
+                | Unfold::Between {
+                    resume: Some((_, next)),
                     ..
+                } => {
+                    let (child, _, local) = self.context_child(at, event).unwrap();
+                    let inside_resume = layout
+                        .retained(self.protocol, get(self.rows, next), retained)
+                        .is_some();
+                    if (child == next) != inside_resume {
+                        return false;
+                    }
+                    at = child;
+                    event = local;
                 }
-                | Unfold::Before {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                } => match insertion_part(event, focus[0], self.count(next)) {
-                    InsertPart::Resumed(local) => {
-                        if layout
-                            .retained(self.protocol, get(self.rows, next), retained)
-                            .is_none()
-                        {
-                            return false;
-                        }
-                        event = local;
-                        at = next;
-                    }
-                    InsertPart::Earlier(local) => {
-                        if layout
-                            .retained(self.protocol, get(self.rows, next), retained)
-                            .is_some()
-                        {
-                            return false;
-                        }
-                        event = local;
-                        at = earlier;
-                    }
-                },
+                Unfold::Between { resume: None, .. } | Unfold::LiftChoice { .. } => {
+                    let (child, _, local) = self.context_child(at, event).unwrap();
+                    at = child;
+                    event = local;
+                }
             }
         }
     }
@@ -943,67 +1338,24 @@ impl Unfolded<'_, '_> {
         (first < span[1]).then_some((kind, first))
     }
 
-    pub(super) fn independent_between(&self, mut first: usize, mut second: usize) -> bool {
-        if first >= second || second >= self.event_count() {
-            return false;
-        }
-        let mut at = self.steps.len() - 1;
-        loop {
-            let count = |node| self.rows[5 * node + 4];
-            match self.steps[at] {
-                Unfold::Source => return false,
-                Unfold::Once(body) => at = body,
-                Unfold::Sequence([a, b])
-                | Unfold::Parallel([a, b])
-                | Unfold::Choice([a, b])
-                | Unfold::More([a, b])
-                | Unfold::Independent([a, b])
-                | Unfold::After {
-                    earlier: a,
-                    next: b,
-                    ..
-                } => {
-                    if second < count(a) {
-                        at = a;
-                    } else if first >= count(a) {
-                        first -= count(a);
-                        second -= count(a);
-                        at = b;
-                    } else {
-                        return matches!(self.steps[at], Unfold::Independent(_));
-                    }
-                }
-                Unfold::Alongside {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                }
-                | Unfold::Before {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                } => {
-                    match (
-                        insertion_part(first, focus[0], count(next)),
-                        insertion_part(second, focus[0], count(next)),
-                    ) {
-                        (InsertPart::Earlier(a), InsertPart::Earlier(b)) => {
-                            first = a;
-                            second = b;
-                            at = earlier;
-                        }
-                        (InsertPart::Resumed(a), InsertPart::Resumed(b)) => {
-                            first = a;
-                            second = b;
-                            at = next;
-                        }
-                        _ => return false,
-                    }
-                }
+    fn sequence_boundary_after(&self, mut span: [usize; 2], after: usize) -> Option<usize> {
+        let mut boundary = None;
+        while let Some((NodeKind::Sequence | NodeKind::LayoutCut, split)) = self.parts(span) {
+            if after < split {
+                boundary = Some(split);
+                span[1] = split;
+            } else {
+                span[0] = split;
             }
         }
+        boundary
+    }
+
+    pub(super) fn independent_between(&self, first: usize, second: usize) -> bool {
+        first < second
+            && self
+                .common_context(first, second)
+                .is_some_and(|(proof, _)| matches!(self.steps[proof], Unfold::Independent(_)))
     }
 
     /// Number of distinct positions in this finite expansion.
@@ -1016,52 +1368,12 @@ impl Unfolded<'_, '_> {
         if event >= self.event_count() {
             return None;
         }
-        let mut at = self.steps.len() - 1;
-        loop {
-            let count = |node| self.rows[5 * node + 4];
-            match self.steps[at] {
-                Unfold::Source => return Some((get(self.rows, at).start + event) as u16),
-                Unfold::Once(body) => at = body,
-                Unfold::Sequence([a, b])
-                | Unfold::Parallel([a, b])
-                | Unfold::Choice([a, b])
-                | Unfold::More([a, b])
-                | Unfold::Independent([a, b])
-                | Unfold::After {
-                    earlier: a,
-                    next: b,
-                    ..
-                } => {
-                    if event < count(a) {
-                        at = a;
-                    } else {
-                        event -= count(a);
-                        at = b;
-                    }
-                }
-                Unfold::Alongside {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                }
-                | Unfold::Before {
-                    earlier,
-                    next,
-                    focus,
-                    ..
-                } => match insertion_part(event, focus[0], count(next)) {
-                    InsertPart::Earlier(local) => {
-                        event = local;
-                        at = earlier;
-                    }
-                    InsertPart::Resumed(local) => {
-                        event = local;
-                        at = next;
-                    }
-                },
-            }
+        let mut proof = self.steps.len() - 1;
+        while let Some((child, _, local)) = self.context_child(proof, event) {
+            proof = child;
+            event = local;
         }
+        Some((get(self.rows, proof).start + event) as u16)
     }
 
     /// Source sequence order of two expanded events. Parallel siblings and
@@ -1083,6 +1395,29 @@ impl Unfolded<'_, '_> {
                     );
                 }
                 Unfold::Once(body) => at = body,
+                Unfold::LiftChoice {
+                    earlier,
+                    parent,
+                    choice_split,
+                    choice_on_right,
+                    right,
+                    ..
+                } => {
+                    let lift = LiftedChoice::new(parent, choice_split, choice_on_right, right);
+                    if (lift.bounds[0]..lift.bounds[1]).contains(&first)
+                        && (lift.bounds[0]..lift.bounds[1]).contains(&second)
+                        && first < lift.choice_split
+                        && lift.choice_split <= second
+                    {
+                        return false;
+                    }
+                    first = lift.original(first);
+                    second = lift.original(second);
+                    if first >= second {
+                        return false;
+                    }
+                    at = earlier;
+                }
                 Unfold::Sequence([a, b])
                 | Unfold::More([a, b])
                 | Unfold::After {
@@ -1148,6 +1483,50 @@ impl Unfolded<'_, '_> {
                         }
                     }
                 }
+                Unfold::Between {
+                    earlier,
+                    resume,
+                    branches,
+                    through,
+                    ..
+                } => {
+                    let cut = ParallelCut {
+                        branches,
+                        through,
+                        added: resume.map_or(0, |(_, next)| count(next)),
+                    };
+                    if resume.is_some()
+                        && let (Some(a), Some(b)) = (cut.phase(first), cut.phase(second))
+                        && a < b
+                    {
+                        return true;
+                    }
+                    match (cut.part(first), cut.part(second)) {
+                        (InsertPart::Earlier(a), InsertPart::Earlier(b)) => {
+                            if a >= b {
+                                return false;
+                            }
+                            first = a;
+                            second = b;
+                            at = earlier;
+                        }
+                        (InsertPart::Resumed(a), InsertPart::Resumed(b)) => {
+                            first = a;
+                            second = b;
+                            at = resume.unwrap().1;
+                        }
+                        (InsertPart::Resumed(_), InsertPart::Earlier(b)) => {
+                            first = branches[0];
+                            second = b;
+                            at = earlier;
+                        }
+                        (InsertPart::Earlier(a), InsertPart::Resumed(_)) => {
+                            first = a;
+                            second = branches[0];
+                            at = earlier;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1157,6 +1536,10 @@ impl Unfolded<'_, '_> {
         self.protocol
     }
 }
+
+// The checked parent constructor of a lifted choice shares the source
+// region's packed word, above its 16-bit first marker and roll marker.
+const LIFTED_SEQUENCE: usize = 1 << 17;
 
 fn put(rows: &mut [usize], index: usize, region: Region) {
     rows[5 * index..5 * index + 4].copy_from_slice(&[
@@ -1172,19 +1555,19 @@ fn get(rows: &[usize], index: usize) -> Region {
         end: rows[5 * index + 1],
         first: rows[5 * index + 2] & 0xffff,
         last: rows[5 * index + 3],
-        rolled: rows[5 * index + 2] >> 16 != 0,
+        rolled: rows[5 * index + 2] & (1 << 16) != 0,
     }
 }
 
 impl SourcePath<'_, '_, '_> {
-    // Locate nonempty earlier copies in the same source-sequence invocation.
-    // The chain contains only rolls whose next child contains prior. A roll
-    // also containing target is above the divergence, so cannot provide credit.
+    // Locate earlier visits in the same source-sequence invocation.
+    // The chain contains only resumed bodies that contain prior. A resumed
+    // body containing target as well is not a preceding visit of that target.
     pub(super) fn earlier_rolls(
         &self,
         prior: usize,
         target: usize,
-        mut complete: impl FnMut(usize, usize, usize) -> bool,
+        mut complete: impl FnMut(usize, usize, Option<usize>) -> bool,
     ) -> bool {
         let source = self.unfolding();
         let count = source.event_count();
@@ -1208,7 +1591,11 @@ impl SourcePath<'_, '_, '_> {
             if base <= ranks[target] && ranks[target] - base < source.count(proof) {
                 continue;
             }
-            let body = get(source.rows, proof);
+            let (body, copies) = match source.steps[proof] {
+                Unfold::More([earlier, _]) => (get(source.rows, proof), Some(earlier)),
+                Unfold::After { next, .. } => (get(source.rows, next), None),
+                _ => unreachable!("indexed resumed visits"),
+            };
             if region.start <= body.start
                 && body.end <= region.end
                 && body.end <= target_origin
@@ -1219,13 +1606,9 @@ impl SourcePath<'_, '_, '_> {
                     body.end - 1 - region.start,
                     target_origin - region.start,
                 )
+                && complete(proof, base, copies)
             {
-                let Unfold::More([earlier, _]) = source.steps[proof] else {
-                    unreachable!();
-                };
-                if complete(proof, base, earlier) {
-                    return true;
-                }
+                return true;
             }
         }
         false
@@ -1361,6 +1744,7 @@ impl Layout {
         mut region: Region,
         mut span: [usize; 2],
         mut event: usize,
+        sliced_sequence: bool,
     ) -> Option<(NodeKind, bool)> {
         loop {
             if span[0] >= span[1] || span[1] > region.end - region.start {
@@ -1371,16 +1755,21 @@ impl Layout {
                 Head::Roll(body) => region = body,
                 Head::Message => return (span == [0, 1]).then_some((NodeKind::Message, false)),
                 Head::Sequence(children) | Head::Parallel(children) | Head::Choice(_, children) => {
-                    if span == [0, region.end - region.start] {
+                    let split = children[0].end - children[0].start;
+                    if span == [0, region.end - region.start]
+                        || sliced_sequence
+                            && matches!(head, Head::Sequence(_))
+                            && span[0] < split
+                            && split < span[1]
+                    {
                         let kind = match head {
                             Head::Sequence(_) => NodeKind::Sequence,
                             Head::Parallel(_) => NodeKind::Parallel,
-                            Head::Choice(key, _) => NodeKind::Choice(key),
+                            Head::Choice(key, _) => NodeKind::Choice(key, None),
                             Head::Message | Head::Roll(_) => unreachable!(),
                         };
                         return Some((kind, event < children[0].end - children[0].start));
                     }
-                    let split = children[0].end - children[0].start;
                     if span[1] <= split {
                         region = children[0];
                     } else if span[0] >= split {
@@ -1452,7 +1841,9 @@ pub(super) enum NodeKind {
     Message,
     Sequence,
     Parallel,
-    Choice(u16),
+    /// An ordering of leaves for further slicing, with the original dependencies.
+    LayoutCut,
+    Choice(u16, Option<bool>),
 }
 
 #[cfg(test)]
@@ -1469,13 +1860,20 @@ fn subtree_at(
     if !(span[0] <= event && event < span[1]) {
         return None;
     }
+    let mut sliced_sequence = false;
     loop {
         let count = |node| rows[5 * node + 4];
         if span[0] >= span[1] || span[1] > count(at) {
             return None;
         }
         if span == [0, count(at)]
-            && !matches!(steps[at], Unfold::Alongside { .. } | Unfold::Before { .. })
+            && !matches!(
+                steps[at],
+                Unfold::Alongside { .. }
+                    | Unfold::Before { .. }
+                    | Unfold::Between { .. }
+                    | Unfold::LiftChoice { .. }
+            )
         {
             return Some(match steps[at] {
                 Unfold::Source => {
@@ -1484,6 +1882,7 @@ fn subtree_at(
                         get(rows, at),
                         span,
                         event,
+                        sliced_sequence,
                     );
                 }
                 Unfold::Once(body) => {
@@ -1501,19 +1900,64 @@ fn subtree_at(
                         protocol.records
                             [Layout::checked(protocol).scopes.start + get(rows, at).first]
                             .causal_key(),
+                        None,
                     ),
                     event < count(a),
                 ),
-                Unfold::Alongside { .. } | Unfold::Before { .. } => {
+                Unfold::Alongside { .. }
+                | Unfold::Before { .. }
+                | Unfold::Between { .. }
+                | Unfold::LiftChoice { .. } => {
                     unreachable!("insertions use the graft traversal below");
                 }
             });
         }
         match steps[at] {
             Unfold::Source => {
-                return Layout::checked(protocol).source_at(protocol, get(rows, at), span, event);
+                return Layout::checked(protocol).source_at(
+                    protocol,
+                    get(rows, at),
+                    span,
+                    event,
+                    sliced_sequence,
+                );
             }
             Unfold::Once(body) => at = body,
+            Unfold::LiftChoice {
+                earlier,
+                parent,
+                choice_split,
+                scope,
+                choice_on_right,
+                right,
+            } => {
+                let lift = LiftedChoice::new(parent, choice_split, choice_on_right, right);
+                if span == lift.bounds {
+                    return Some((
+                        NodeKind::Choice(scope, Some(right)),
+                        event < lift.choice_split,
+                    ));
+                }
+                if span == lift.active
+                    || (sliced_sequence
+                        && lift.active[0] <= span[0]
+                        && span[0] < lift.active_split
+                        && lift.active_split < span[1]
+                        && span[1] <= lift.active[1])
+                {
+                    let sequence = rows[5 * at + 2] & LIFTED_SEQUENCE != 0;
+                    let kind = if sequence {
+                        NodeKind::Sequence
+                    } else {
+                        NodeKind::Parallel
+                    };
+                    return (span == lift.active || sequence)
+                        .then_some((kind, event < lift.active_split));
+                }
+                span = lift.original_span(span)?;
+                event = lift.original(event);
+                at = earlier;
+            }
             Unfold::Sequence([a, b])
             | Unfold::Parallel([a, b])
             | Unfold::Choice([a, b])
@@ -1531,6 +1975,13 @@ fn subtree_at(
                     span[1] -= count(a);
                     event -= count(a);
                     at = b;
+                } else if sliced_sequence
+                    && matches!(
+                        steps[at],
+                        Unfold::Sequence(_) | Unfold::More(_) | Unfold::After { .. }
+                    )
+                {
+                    return Some((NodeKind::Sequence, event < count(a)));
                 } else {
                     return None;
                 }
@@ -1578,6 +2029,113 @@ fn subtree_at(
                         return None;
                     }
                     at = earlier;
+                }
+            }
+            Unfold::Between {
+                earlier,
+                resume,
+                branches,
+                through,
+                ..
+            } => {
+                let cut = ParallelCut {
+                    branches,
+                    through,
+                    added: resume.map_or(0, |(_, next)| count(next)),
+                };
+                let start = branches[0];
+                let end = branches[2] + cut.added;
+                let [begin, finish] = cut.resumed();
+                match span {
+                    [a, b]
+                        if (a == start && b == end)
+                            || (sliced_sequence
+                                && start <= a
+                                && a < begin
+                                && begin < b
+                                && b <= end) =>
+                    {
+                        let kind = if resume.is_some() {
+                            NodeKind::Sequence
+                        } else {
+                            NodeKind::LayoutCut
+                        };
+                        return Some((kind, event < begin));
+                    }
+                    [a, b]
+                        if cut.added != 0
+                            && ((a == begin && b == end)
+                                || (sliced_sequence
+                                    && begin <= a
+                                    && a < finish
+                                    && finish < b
+                                    && b <= end)) =>
+                    {
+                        return Some((NodeKind::Sequence, event < finish));
+                    }
+                    [a, b] if begin <= a && b <= finish => {
+                        span = [a - begin, b - begin];
+                        event -= begin;
+                        at = resume.unwrap().1;
+                    }
+                    [a, b] if b <= start || end <= a || (a <= start && end <= b) => {
+                        if end <= a {
+                            span[0] -= cut.added;
+                        }
+                        if end <= b {
+                            span[1] -= cut.added;
+                        }
+                        event = match cut.part(event) {
+                            InsertPart::Earlier(local) => local,
+                            InsertPart::Resumed(_) => start,
+                        };
+                        at = earlier;
+                    }
+                    [a, b] if sliced_sequence && a < start && start < b && b < end => {
+                        // An enclosing sequence slice may keep only the first
+                        // part of this cut. One original leaf locates the
+                        // same ancestor boundary as the entire cut.
+                        span[1] = start + 1;
+                        event = event.min(start);
+                        at = earlier;
+                    }
+                    [a, b] if sliced_sequence && start < a && a < end && end < b => {
+                        span = [branches[2] - 1, b - cut.added];
+                        event = if event < end {
+                            span[0]
+                        } else {
+                            event - cut.added
+                        };
+                        at = earlier;
+                    }
+                    [a, b] => {
+                        let (regions, phase_start, phase_end) = if b <= begin && a >= start {
+                            (cut.prefixes(), start, begin)
+                        } else if a >= finish && b <= end {
+                            (cut.suffixes(), finish, end)
+                        } else {
+                            return None;
+                        };
+                        let [left, right] = regions;
+                        let split = phase_start + (left[1] - left[0]);
+                        if span == [phase_start, phase_end]
+                            && phase_start < split
+                            && split < phase_end
+                        {
+                            return Some((NodeKind::Parallel, event < split));
+                        }
+                        let (old_start, new_start) = if b <= split {
+                            (left[0], phase_start)
+                        } else if split <= a {
+                            (right[0], split)
+                        } else {
+                            return None;
+                        };
+                        span = [old_start + (a - new_start), old_start + (b - new_start)];
+                        event = old_start + (event - new_start);
+                        sliced_sequence = true;
+                        at = earlier;
+                    }
                 }
             }
         }

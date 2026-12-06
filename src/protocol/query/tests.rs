@@ -954,9 +954,10 @@ fn selections(source: &super::super::Unfolded, span: [usize; 2]) -> Vec<Vec<Rout
     }
     let left = selections(source, [span[0], split]);
     let right = selections(source, [split, span[1]]);
-    if matches!(kind, NodeKind::Choice(_)) {
+    if let NodeKind::Choice(_, fixed) = kind {
         [(false, left), (true, right)]
             .into_iter()
+            .filter(|(right, _)| fixed.is_none_or(|arm| arm == *right))
             .flat_map(|(right, children)| {
                 children.into_iter().map(move |mut choices| {
                     choices.insert(0, RouteChoice { span, right });
@@ -1188,7 +1189,7 @@ fn compare(snapshot: &[tap::TapEvent], steps: &[Unfold]) {
         .iter()
         .flatten()
         .map(|choice| match source.parts(choice.span).unwrap().0 {
-            super::super::unfolding::NodeKind::Choice(scope) => scope,
+            super::super::unfolding::NodeKind::Choice(scope, _) => scope,
             _ => unreachable!("choice enumeration contains only choices"),
         })
         .chain([u16::MAX])
@@ -1208,7 +1209,7 @@ fn compare(snapshot: &[tap::TapEvent], steps: &[Unfold]) {
     }
     for (path, choices) in paths.iter().zip(&choices) {
         for choice in choices {
-            let (super::super::unfolding::NodeKind::Choice(scope), _) =
+            let (super::super::unfolding::NodeKind::Choice(scope, _), _) =
                 source.parts(choice.span).unwrap()
             else {
                 unreachable!("selection enumeration contains only choices");
@@ -1344,7 +1345,7 @@ fn root_route(
     let mut span = [0, source.event_count()];
     loop {
         let (kind, split) = source.parts(span)?;
-        if kind == NodeKind::Choice(scope) {
+        if matches!(kind, NodeKind::Choice(key, _) if key == scope) {
             return Some((span, event >= split));
         }
         if kind == NodeKind::Message {

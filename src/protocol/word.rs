@@ -224,6 +224,15 @@ impl SourcePath<'_, '_, '_> {
                         point.event(),
                         actor,
                         &contains,
+                    ))
+                && !(matches!(point, SourcePoint::Accepted(_))
+                    && prior.event() != point.event()
+                    && self.reply_keeps_earlier_visit(
+                        prior.event(),
+                        point.event(),
+                        actor,
+                        history.clone(),
+                        &contains,
                     )))
                 || can_resume
                     && prior.event() < point.event()
@@ -233,6 +242,51 @@ impl SourcePath<'_, '_, '_> {
                             && source.same_resumption(prior.event(), point.event(), entry.event())
                     })
         }
+    }
+
+    fn reply_keeps_earlier_visit(
+        &self,
+        prior: usize,
+        target: usize,
+        actor: u8,
+        history: impl Clone + Iterator<Item = SourcePoint>,
+        contains: impl Fn(SourcePoint) -> bool,
+    ) -> bool {
+        let source = self.unfolding();
+        let protocol = source.protocol();
+        let layout = Layout::checked(protocol);
+        let role = |event: usize, direction| {
+            let origin = usize::from(self.origin(event).expect("selected event"));
+            (protocol.records[layout.sources.start + origin].arg0() >> direction) & 255u32
+        };
+        self.earlier_rolls(prior, target, |proof, base, copies| {
+            if copies.is_some() {
+                return false;
+            }
+            let invocation = source.common_context(prior, target);
+            let committed_receipt = history.clone().any(|point| {
+                let SourcePoint::Received(event) = point else {
+                    return false;
+                };
+                self.point_actor(point) == Some(actor)
+                    && role(event, 16) == role(target, 24)
+                    && source.common_context(prior, event) == invocation
+                    && self.source_before(event, target)
+            });
+            if !committed_receipt {
+                return false;
+            }
+            let active = history.clone().any(|point| {
+                source.local_position(point.event(), proof, base)
+                    .is_some_and(|local| source.resumed_body(proof, local).is_some())
+                    && (self.point_actor(point) == Some(actor)
+                        || matches!(point, SourcePoint::Accepted(event) if self.actors(event).is_some_and(|[_, receiver]| receiver == actor)))
+            });
+            !active && self.completed_visit((prior, actor), &contains, |event| {
+                source.local_position(event, proof, base)
+                    .is_some_and(|local| source.resumption_anchor_contains(proof, local))
+            })
+        })
     }
 
     // Completion belongs to this physical actor in one selected earlier
@@ -251,7 +305,14 @@ impl SourcePath<'_, '_, '_> {
         {
             return true;
         }
-        self.earlier_rolls(prior, target, |proof, base, earlier| {
+        self.earlier_rolls(prior, target, |proof, base, copies| {
+            let Some(earlier) = copies else {
+                return self.completed_visit((prior, actor), &contains, |event| {
+                    source
+                        .local_position(event, proof, base)
+                        .is_some_and(|local| source.resumption_anchor_contains(proof, local))
+                });
+            };
             let mut first = 0;
             while first < source.count(earlier) {
                 let Some(span) = source.copy_range(earlier, first) else {
@@ -301,14 +362,24 @@ impl SourcePath<'_, '_, '_> {
         present
     }
 
-    pub(super) fn may_credit_incoming(&self, prior: SourcePoint, target: SourcePoint) -> bool {
-        matches!(target, SourcePoint::Received(_))
-            && prior.event() != target.event()
-            && (self
-                .unfolding()
-                .earlier_graft(prior.event(), target.event())
-                .is_some()
-                || self.earlier_rolls(prior.event(), target.event(), |_, _, _| true))
+    pub(super) fn may_use_earlier_visit(&self, prior: SourcePoint, target: SourcePoint) -> bool {
+        if prior.event() == target.event() {
+            return false;
+        }
+        match target {
+            SourcePoint::Received(_) => {
+                self.unfolding()
+                    .earlier_graft(prior.event(), target.event())
+                    .is_some()
+                    || self.earlier_rolls(prior.event(), target.event(), |_, _, _| true)
+            }
+            SourcePoint::Accepted(_) => {
+                self.earlier_rolls(prior.event(), target.event(), |_, _, copies| {
+                    copies.is_none()
+                })
+            }
+            _ => false,
+        }
     }
 
     // For a fixed target, the nearest boundary at or after `first` whose
@@ -316,42 +387,61 @@ impl SourcePath<'_, '_, '_> {
     // backwards once instead of climbing the same parent chain per pair.
     // All paths of this unfolding share this immutable structural relation.
     pub(super) fn mark_source_before(&self, target: usize, rows: &mut [usize]) {
-        let mut ordered = false;
+        let mut boundary = 1;
         for first in (0..rows.len()).rev() {
-            if first >= target {
-                ordered = false;
-            } else if target < self.index[3 * first + 1] {
-                ordered = self.index[3 * first + 2] == 0;
+            if first < target && target < self.index[3 * first + 1] {
+                boundary = self.index[3 * first + 2];
             }
+            let ordered = first < target
+                && match boundary {
+                    0 => true,
+                    super::path::LAYOUT_CUT => self.unfolding().before(first, target),
+                    _ => false,
+                };
             rows[first] = (rows[first] & !SOURCE_ORDER) | if ordered { SOURCE_ORDER } else { 0 };
         }
     }
 
-    // Transpose of the same relation. Ancestors extend the covered suffix in
-    // disjoint intervals; each interval inherits its first containing node's
-    // sequence/par/route kind. Used before the backwards query sweep so both
-    // directions share one temporary bit in the query's existing words.
+    // Ancestors extend the ordered suffix in disjoint intervals. Leave
+    // unrelated parallel and choice intervals out of the iterator entirely.
+    pub(super) fn source_after(
+        &self,
+        target: usize,
+        count: usize,
+    ) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+        let mut start = target + 1;
+        let mut boundary = (start < count).then_some(target);
+        let mut layout_suffix = 0..0;
+        core::iter::from_fn(move || {
+            loop {
+                if let Some(next) =
+                    layout_suffix.find(|&next| self.unfolding().before(target, next))
+                {
+                    return Some(next..next + 1);
+                }
+                let at = boundary?;
+                let row = &self.index[3 * at..3 * at + 3];
+                let range = start..row[1];
+                boundary = (row[0] != usize::MAX).then_some(row[0]);
+                start = range.end;
+                match row[2] {
+                    0 if !range.is_empty() => return Some(range),
+                    super::path::LAYOUT_CUT => layout_suffix = range,
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn mark_source_after(&self, target: usize, rows: &mut [usize]) {
         for row in rows.iter_mut() {
             *row &= !SOURCE_ORDER;
         }
-        let mut start = target + 1;
-        if start == rows.len() {
-            return;
-        }
-        let mut boundary = target;
-        loop {
-            let row = &self.index[3 * boundary..3 * boundary + 3];
-            if row[2] == 0 {
-                for point in &mut rows[start..row[1]] {
-                    *point |= SOURCE_ORDER;
-                }
+        for range in self.source_after(target, rows.len()) {
+            for row in &mut rows[range] {
+                *row |= SOURCE_ORDER;
             }
-            start = row[1];
-            if row[0] == usize::MAX {
-                return;
-            }
-            boundary = row[0];
         }
     }
 
@@ -366,7 +456,11 @@ impl SourcePath<'_, '_, '_> {
         loop {
             let row = &self.index[3 * boundary..3 * boundary + 3];
             if second < row[1] {
-                return row[2] == 0;
+                return match row[2] {
+                    0 => true,
+                    super::path::LAYOUT_CUT => self.unfolding().before(first, second),
+                    _ => false,
+                };
             }
             boundary = row[0];
         }
@@ -395,9 +489,13 @@ impl SourcePath<'_, '_, '_> {
         loop {
             let row = &self.index[3 * boundary..3 * boundary + 3];
             if second < row[1] {
-                return row[2] == 0;
+                return match row[2] {
+                    0 => true,
+                    super::path::LAYOUT_CUT => self.unfolding().before(first, second),
+                    _ => false,
+                };
             }
-            if row[2] >= 2 {
+            if row[2] >= 2 && row[2] != super::path::LAYOUT_CUT {
                 let span = if first > boundary {
                     [boundary + 1, row[1]]
                 } else {

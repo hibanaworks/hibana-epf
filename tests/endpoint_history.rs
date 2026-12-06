@@ -2495,6 +2495,332 @@ fn retained_cohorts_can_reenter_in_a_different_order_from_the_source() {
 }
 
 #[test]
+fn audit_places_a_resumed_visit_between_the_prefixes_and_suffixes_of_both_arms() {
+    type Revisit = Msg<1, ()>;
+    type Left = Msg<2, ()>;
+    type LeftDone = Msg<3, ()>;
+    type Right = Msg<4, ()>;
+    type RightDone = Msg<5, ()>;
+    type Lead = Msg<6, ()>;
+    type Peer = Msg<7, ()>;
+    type Third = Msg<8, ()>;
+    type ThirdDone = Msg<9, ()>;
+    type Skip = Msg<10, ()>;
+    let retained = g::send::<7, 7, Revisit>().roll();
+    let continuation = g::seq(
+        g::send::<7, 7, Lead>(),
+        g::par(
+            g::seq(g::send::<7, 7, Left>(), g::send::<7, 7, LeftDone>()),
+            g::seq(g::send::<7, 7, Right>(), g::send::<7, 7, RightDone>()).roll(),
+        ),
+    );
+    let direct = project::<7>(&g::seq(retained, continuation));
+    let nested = project::<7>(&g::seq(
+        g::par(retained, g::send::<7, 7, Peer>()),
+        continuation,
+    ));
+    let after_sibling = project::<7>(&g::seq(
+        g::route(
+            g::seq(retained, g::send::<7, 7, Peer>().roll()),
+            g::send::<7, 7, Skip>(),
+        ),
+        continuation,
+    ));
+    let compound = project::<7>(&g::seq(
+        g::par(retained, g::send::<7, 7, Peer>()),
+        g::seq(
+            g::send::<7, 7, Lead>(),
+            g::par(
+                g::seq(g::send::<7, 7, Left>(), g::send::<7, 7, LeftDone>()),
+                g::par(
+                    g::seq(g::send::<7, 7, Right>(), g::send::<7, 7, RightDone>()).roll(),
+                    g::seq(g::send::<7, 7, Third>(), g::send::<7, 7, ThirdDone>()),
+                ),
+            ),
+        ),
+    ));
+    let cases: [(&[u8], &[u8]); 4] = [
+        (&[2, 4], &[3, 5]),
+        (&[4, 2], &[5, 3]),
+        (&[2, 4, 5], &[3, 4, 5]),
+        (&[4, 5, 2], &[4, 5, 3]),
+    ];
+    let compound_cases: [(&[u8], &[u8]); 4] = [
+        (&[2, 4, 8], &[3, 5, 9]),
+        (&[8, 4, 2], &[9, 5, 3]),
+        (&[2, 4, 5, 8], &[3, 4, 5, 9]),
+        (&[8, 4, 5, 2], &[9, 4, 5, 3]),
+    ];
+    for (program, initial, prefix, cases) in [
+        (direct, &[1u8][..], &[0u16][..], cases),
+        (nested, &[1, 7][..], &[0, 1][..], cases),
+        (after_sibling, &[1, 7, 7][..], &[0, 1, 1, 2][..], cases),
+        (compound, &[1, 7][..], &[0, 1][..], compound_cases),
+    ] {
+        let snapshot: Vec<_> = tap::projected(&program).collect();
+        let mut protocol_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+        let protocol = Protocol::new(&snapshot, &mut protocol_storage).unwrap();
+        let offset = prefix.len() - 1;
+        for (early, late) in cases {
+            let mut slab = [0; 8192];
+            let mut storage = SessionKitStorage::uninit();
+            let kit = storage
+                .init()
+                .rendezvous(
+                    &mut slab,
+                    DelayedPublication {
+                        inbox: Cell::new(Ok(None)),
+                        reader: Cell::new(None),
+                        resource: None,
+                        backpressured_receiver: None,
+                    },
+                )
+                .unwrap();
+            let mut endpoint = kit.enter(SessionId::new(210), &program).unwrap();
+            let mut tap = kit.tap();
+            let mut captured: Vec<_> = tap.by_ref().collect();
+            let mut cx = Context::from_waker(Waker::noop());
+            for label in initial
+                .iter()
+                .copied()
+                .chain([6])
+                .chain(early.iter().copied())
+                .chain([1])
+                .chain(late.iter().copied())
+            {
+                let result = match label {
+                    1 => core::pin::pin!(endpoint.send::<Revisit>(&())).poll(&mut cx),
+                    2 => core::pin::pin!(endpoint.send::<Left>(&())).poll(&mut cx),
+                    3 => core::pin::pin!(endpoint.send::<LeftDone>(&())).poll(&mut cx),
+                    4 => core::pin::pin!(endpoint.send::<Right>(&())).poll(&mut cx),
+                    5 => core::pin::pin!(endpoint.send::<RightDone>(&())).poll(&mut cx),
+                    6 => core::pin::pin!(endpoint.send::<Lead>(&())).poll(&mut cx),
+                    7 => core::pin::pin!(endpoint.send::<Peer>(&())).poll(&mut cx),
+                    8 => core::pin::pin!(endpoint.send::<Third>(&())).poll(&mut cx),
+                    9 => core::pin::pin!(endpoint.send::<ThirdDone>(&())).poll(&mut cx),
+                    _ => unreachable!(),
+                };
+                assert!(matches!(result, Poll::Ready(Ok(()))), "{label}: {result:?}");
+                captured.extend(tap.by_ref());
+            }
+            let capture = Capture::new(&captured, tap.checkpoint()).unwrap();
+            let capacity = 2 * (captured.len() + snapshot.len()) + 1;
+            let mut unfolding = vec![hibana_epf::Unfold::Source; capacity];
+            let mut order = vec![
+                RecordId {
+                    producer: 0,
+                    ordinal: 0
+                };
+                captured.len()
+            ];
+            let mut occurrences = vec![None; captured.len()];
+            let mut acceptances = vec![
+                hibana_epf::Acceptance {
+                    first_poll: order[0],
+                    before: 0
+                };
+                captured.len()
+            ];
+            let producers = vec![0; captured.len()];
+            let mut workspace =
+                vec![0; protocol.audit_workspace_len(&[capture], capacity).unwrap()];
+            let audit = protocol
+                .audit(
+                    &[capture],
+                    hibana_epf::AuditStorage {
+                        unfolding: &mut unfolding,
+                        execution: hibana_epf::ExecutionStorage {
+                            session: 210,
+                            observed_producers: &producers,
+                            order: &mut order,
+                            occurrences: &mut occurrences,
+                            acceptances: &mut acceptances,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .unwrap();
+            let source = audit.path().unfolding();
+            let (expected, revisit): (&[u16], usize) =
+                match (early.contains(&8), early.contains(&5)) {
+                    (false, false) => (&[0, 1, 2, 4, 0, 3, 5], 4),
+                    (false, true) => (&[0, 1, 2, 4, 5, 0, 3, 4, 5], 5),
+                    (true, false) => (&[0, 1, 2, 4, 6, 0, 3, 5, 7], 5),
+                    (true, true) => (&[0, 1, 2, 4, 5, 6, 0, 3, 4, 5, 7], 6),
+                };
+            let expected: Vec<u16> = prefix
+                .iter()
+                .copied()
+                .chain(expected[1..].iter().map(|&origin| {
+                    if origin == 0 {
+                        0
+                    } else {
+                        origin + prefix.last().unwrap()
+                    }
+                }))
+                .collect();
+            let revisit = revisit + offset;
+            assert_eq!(
+                (0..source.event_count())
+                    .map(|i| source.origin(i).unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(source.before(2 + offset, revisit) && source.before(3 + offset, revisit));
+            assert!(source.before(revisit, revisit + 1) && source.before(revisit, revisit + 2));
+            assert!(
+                !source.before(2 + offset, 3 + offset) && !source.before(revisit + 1, revisit + 2)
+            );
+            if early.contains(&8) {
+                let third = revisit - 1;
+                assert!(source.before(third, revisit));
+                assert!(source.before(revisit, source.event_count() - 1));
+                assert!(!source.before(2 + offset, third));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_receiver_can_supply_the_parallel_cut_when_the_sender_sees_no_continuation() {
+    type Message = Msg<1, ()>;
+    type Left = Msg<2, ()>;
+    type LeftDone = Msg<3, ()>;
+    type Right = Msg<4, ()>;
+    type RightDone = Msg<5, ()>;
+    type LeftWork = Msg<6, ()>;
+    type RightWork = Msg<7, ()>;
+    let global = g::seq(
+        g::send::<0, 1, Message>().roll(),
+        g::par(
+            g::seq(
+                g::send::<1, 1, Left>(),
+                g::seq(g::send::<1, 1, LeftWork>(), g::send::<1, 1, LeftDone>()),
+            ),
+            g::seq(
+                g::send::<1, 1, Right>(),
+                g::seq(g::send::<1, 1, RightWork>(), g::send::<1, 1, RightDone>()),
+            ),
+        ),
+    );
+    let first = project::<0>(&global);
+    let second = project::<1>(&global);
+    let snapshot: Vec<_> = tap::projected(&second).collect();
+    let mut slab = [0; 8192];
+    let mut storage = SessionKitStorage::uninit();
+    let kit = storage
+        .init()
+        .rendezvous(
+            &mut slab,
+            DelayedPublication {
+                inbox: Cell::new(Ok(None)),
+                reader: Cell::new(None),
+                resource: None,
+                backpressured_receiver: Some(1),
+            },
+        )
+        .unwrap();
+    let session = SessionId::new(211);
+    let mut sender = kit.enter(session, &first).unwrap();
+    let mut receiver = kit.enter(session, &second).unwrap();
+    let mut tap = kit.tap();
+    let mut records: Vec<_> = tap.by_ref().collect();
+    let mut cx = Context::from_waker(Waker::noop());
+    for visit in 0..2 {
+        let mut send = core::pin::pin!(sender.send::<Message>(&()));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            core::pin::pin!(receiver.recv::<Message>()).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        if visit == 0 {
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<Left>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<Right>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<RightWork>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<LeftWork>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+        } else {
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<RightDone>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                core::pin::pin!(receiver.send::<LeftDone>(&())).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        records.extend(tap.by_ref());
+    }
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.id() == tap::SCOPE_REENTRY)
+            .map(|record| record.causal_key() >> 8)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let capture = Capture::new(&records, tap.checkpoint()).unwrap();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+    let capacity = 2 * (records.len() + snapshot.len()) + 1;
+    let mut proof = vec![hibana_epf::Unfold::Source; capacity];
+    let empty = RecordId {
+        producer: 0,
+        ordinal: 0,
+    };
+    let mut order = vec![empty; records.len()];
+    let mut occurrences = vec![None; records.len()];
+    let mut acceptances = vec![
+        hibana_epf::Acceptance {
+            first_poll: empty,
+            before: 0
+        };
+        records.len()
+    ];
+    let producers = vec![0; records.len()];
+    let mut workspace = vec![0; protocol.audit_workspace_len(&[capture], capacity).unwrap()];
+    let audit = protocol
+        .audit(
+            &[capture],
+            hibana_epf::AuditStorage {
+                unfolding: &mut proof,
+                execution: hibana_epf::ExecutionStorage {
+                    session: session.raw(),
+                    observed_producers: &producers,
+                    order: &mut order,
+                    occurrences: &mut occurrences,
+                    acceptances: &mut acceptances,
+                },
+            },
+            &mut workspace,
+        )
+        .unwrap();
+    let source = audit.path().unfolding();
+    assert_eq!(
+        (0..source.event_count())
+            .map(|event| source.origin(event).unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 4, 5, 0, 3, 6]
+    );
+    assert!((1..5).all(|event| source.before(event, 5)));
+    assert!(source.before(5, 6) && source.before(5, 7));
+    assert!(source.before(1, 2) && source.before(3, 4));
+    assert!(!source.before(1, 3) && !source.before(6, 7));
+}
+
+#[test]
 fn an_observed_send_poll_can_end_in_a_transport_error_without_a_commit() {
     type Message = Msg<7, ()>;
     let global = g::send::<0, 1, Message>();

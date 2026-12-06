@@ -552,10 +552,15 @@ fn compare(snapshot: &[TapEvent], steps: &[Unfold]) {
                 let region = get(source.rows, common);
                 let target_origin = usize::from(source.origin(target).unwrap());
                 for &(proof, base, local) in &left {
-                    let Unfold::More([earlier, _]) = source.step(proof) else {
-                        continue;
+                    let (earlier, body, copies) = match source.step(proof) {
+                        Unfold::More([earlier, _]) => {
+                            (earlier, get(source.rows, proof), Some(earlier))
+                        }
+                        Unfold::After { earlier, next, .. } => {
+                            (earlier, get(source.rows, next), None)
+                        }
+                        _ => continue,
                     };
-                    let body = get(source.rows, proof);
                     if !right.contains(&(proof, base))
                         && source.count(earlier) != 0
                         && local >= source.count(earlier)
@@ -570,7 +575,7 @@ fn compare(snapshot: &[TapEvent], steps: &[Unfold]) {
                             target_origin - region.start,
                         )
                     {
-                        expected.push((proof, base, earlier));
+                        expected.push((proof, base, copies));
                     }
                 }
             }

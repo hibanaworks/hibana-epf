@@ -466,11 +466,32 @@ before the continuation and places the later visits alongside it. For example,
 one client can close a file while another continues using the registry. The
 ordering hint comes from one producer's stream. The resulting execution must
 still satisfy the source dependencies for every producer.
-If this candidate fails,
-the constructor enumerates source-typed derivation trees in increasing size,
+The observed seed can also place a new visit between the prefixes and suffixes
+of a parallel continuation using `Unfold::Between`. Both arm cuts must
+coincide with checked sequence boundaries or the ends of the arm; the retained
+visit's anchor, route choices, custody and execution still undergo the usual
+checks. Reentry ranks come from each actor. Observations from the same
+producer can nominate both parts of the cut, counting a send and its later
+receipt as one occurrence. Between producers only each source stream's own
+order is used. The search restricts occurrence ranks to the subtree being
+cut and reserves separate visits for opposite arms of a choice. It can place
+a retained roll whose original occurrence was inside the left operand of a sequence. A visit provisionally placed around an earlier sibling can also
+be moved into the enclosing continuation using the observed order. An inner
+parallel cut can align that arm's prefixes and suffixes
+before an enclosing cut places the resumed visit. A cut that aligns branches
+without resuming a visit preserves the original source dependencies. When a
+route straddles reentry, the seed can expose its selected arm across an
+enclosing sequence or parallel composition. A committed operation identifies
+its source arm even when its route emitted no selection record. The sibling
+retains its event identities and order. The checker requires the selected arm
+and checks that lifting the choice across an earlier sibling preserves its actor
+bindings. Only events from the original route supply evidence for that
+choice. Lean checks that lifting a selected route preserves source order.
+The fallback enumerates source-typed derivation trees in increasing size,
 including independently repeated parallel bodies and retained-body insertion
 before, alongside and after a continuation. It searches all active route arms
-separately in each expansion. Every candidate still passes `check_execution`.
+separately in each expansion. Parallel cuts are currently proposed by the
+observed seed. Every candidate still passes `check_execution`.
 An unchanged subtree is borrowed as `Unfold::Source`, denoting the established
 one-copy unfolding without constructing another AST. Four Lean claims check
 that this representation preserves event count, source identities, messages and
