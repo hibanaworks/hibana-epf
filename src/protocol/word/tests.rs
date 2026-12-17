@@ -445,12 +445,18 @@ fn indexed_query_preconditions_match_direct_membership_for_every_small_word() {
                         "query={point:?} history={history:?}"
                     );
                     assert_eq!(
-                        path.check_next(history.iter().copied(), (point, history.len()), |prior| {
-                            prefix[prior.event()] & prior.bit() != 0
-                        }),
-                        path.check_next(history.iter().copied(), (point, history.len()), |prior| {
-                            history.contains(&prior)
-                        }),
+                        path.check_next(
+                            history.iter().copied(),
+                            (point, history.len()),
+                            |prior| prefix[prior.event()] & prior.bit() != 0,
+                            &mut RootedMemo::new(path.unfolding().protocol()),
+                        ),
+                        path.check_next(
+                            history.iter().copied(),
+                            (point, history.len()),
+                            |prior| history.contains(&prior),
+                            &mut RootedMemo::new(path.unfolding().protocol()),
+                        ),
                         "source word/error correspondence query={point:?} history={history:?}"
                     );
                 }

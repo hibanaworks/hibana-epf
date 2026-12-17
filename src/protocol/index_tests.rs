@@ -69,6 +69,57 @@ fn retained_scope_index_matches_exhaustive_marker_lookup() {
 }
 
 #[test]
+fn route_head_views_follow_nested_source_constructors_and_exclude_suffixes() {
+    type FirstFile = g::Msg<101, hibana::Endpoint<'static, 9>>;
+    type SecondFile = g::Msg<102, hibana::Endpoint<'static, 10>>;
+    type LaterFile = g::Msg<103, hibana::Endpoint<'static, 11>>;
+    let source = g::seq(
+        g::seq(
+            g::send::<0, 2, FirstFile>(),
+            g::seq(g::send::<1, 2, SecondFile>(), g::send::<3, 2, LaterFile>()),
+        ),
+        g::route(
+            g::par(
+                g::route(
+                    g::send::<9, 2, g::Msg<104, ()>>(),
+                    g::send::<10, 2, g::Msg<105, ()>>(),
+                )
+                .resolve::<78>()
+                .roll(),
+                g::send::<9, 2, g::Msg<106, ()>>(),
+            ),
+            g::seq(
+                g::send::<10, 2, g::Msg<107, ()>>(),
+                g::send::<11, 2, g::Msg<108, ()>>(),
+            ),
+        )
+        .resolve::<77>(),
+    );
+    let snapshot: Vec<_> = tap::projected(&project::<2>(&source)).collect();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let layout = Layout::checked(protocol);
+    for choice in &snapshot[layout.choices.clone()] {
+        for view in 0..=11 {
+            assert_eq!(
+                protocol.source_route_controller_view(choice.causal_key(), view),
+                matches!(view, 9 | 10),
+                "resolver {} view {view}",
+                choice.arg1() - 1,
+            );
+        }
+    }
+    // A missing route and scopes belonging to another constructor are not
+    // controller scopes, even when they contain one of the same logical views.
+    assert!(!protocol.source_route_controller_view(0x1fff, 9));
+    for marker in &snapshot[layout.scopes] {
+        if marker.causal_key() >> 13 != 0 {
+            assert!(!protocol.source_route_controller_view(marker.causal_key(), 9));
+        }
+    }
+}
+
+#[test]
 fn attribution_membership_matches_every_small_prefix_and_rewind() {
     let record = |ordinal: u32, kind: u16, session: u32| {
         let mut bytes = [0; 16];

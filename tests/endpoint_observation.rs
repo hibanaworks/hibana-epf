@@ -147,6 +147,25 @@ fn supplied_source_witness_checks_real_endpoint_visits_and_rejects_mutations() {
     };
     let valid = check(&bytes);
     assert!(valid.status.success(), "{valid:?}");
+    // The new host saver retains the ordinary version-two representation and
+    // checks its actual saved bytes against this same unfiltered capture and
+    // independent producer checkpoint. No supplied source path is used here.
+    let automatic = Command::new(env!("CARGO_BIN_EXE_hibana-epf"))
+        .arg("audit")
+        .arg(root.join("protocol.bin"))
+        .args(["1", "16"])
+        .arg(root.join("capture.bin"))
+        .arg(checkpoint.to_string())
+        .arg("--witness")
+        .arg(root.join("automatic.bin"))
+        .output()
+        .unwrap();
+    assert!(automatic.status.success(), "{automatic:?}");
+    let saved = fs::read(root.join("automatic.bin")).unwrap();
+    assert_eq!(&saved[..8], b"HEPC\0\0\0\x02");
+    let saved_check = check(&saved);
+    assert!(saved_check.status.success(), "{saved_check:?}");
+    assert_eq!(automatic.stdout, saved_check.stdout);
     let order_offset = 44 + steps.len() * 48 + choices.len() * 24;
     let first_commit = records
         .iter()
@@ -263,6 +282,7 @@ fn audit_capture(
         AuditStorage {
             unfolding: &mut unfolding,
             execution: ExecutionStorage {
+                prospective_unfolding: &mut [],
                 session: 1,
                 observed_producers: &observed_producers,
                 order: &mut order,
@@ -523,7 +543,7 @@ fn nested_route_visits_can_change_arms_without_reusing_the_previous_choice() {
         path.execution_workspace_len(&[capture], &witness).unwrap(),
         0,
     );
-    path.check_execution(&[capture], &witness, &mut workspace)
+    path.check_execution(&[capture], &witness, &mut [], &mut workspace)
         .unwrap();
     let mut inferred = vec![None; order.len()];
     let mut inferred_acceptances = [];
@@ -534,6 +554,7 @@ fn nested_route_visits_can_change_arms_without_reusing_the_previous_choice() {
         .interpret(
             &[capture],
             hibana_epf::ExecutionStorage {
+                prospective_unfolding: &mut [],
                 session: 137,
                 observed_producers: &observed_producers,
                 order: &mut inferred_order,
@@ -549,7 +570,7 @@ fn nested_route_visits_can_change_arms_without_reusing_the_previous_choice() {
         }
     }
     assert!(automatic.acceptances.is_empty());
-    path.check_execution(&[capture], &automatic, &mut workspace)
+    path.check_execution(&[capture], &automatic, &mut [], &mut workspace)
         .unwrap();
     // Keep the complete ordinal sequence while replacing the reset that makes
     // the first change of arm legal with an irrelevant observation.

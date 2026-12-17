@@ -1225,3 +1225,287 @@ theorem composed_continuation_cuts_preserve_word (source : Source)
       exact ⟨perm.trans retained, order⟩
 
 end Hibana.Epf.CompactSource
+namespace Hibana.Epf.RouteVisitQuery
+open CompactSource
+
+/-- The existing internal query returns a concrete expanded span and arm. -/
+abbrev CheckedVisit := (Nat × Nat) × Bool
+
+/-- The public Rust RouteChoice has precisely these three fields. The original
+scope remains the caller's query argument; it is not inferred from this span. -/
+structure PublicVisit where
+  start : Nat
+  stop : Nat
+  right : Bool
+  deriving DecidableEq
+
+def publish (checked : Option CheckedVisit) : Option PublicVisit :=
+  checked.map fun entry => ⟨entry.1.1, entry.1.2, entry.2⟩
+
+def erase (entry : PublicVisit) : CheckedVisit :=
+  ((entry.start, entry.stop), entry.right)
+
+/-- Exporting the existing query is lossless, including its None result. This
+does not introduce a second scope lookup or a second source interpreter. -/
+theorem erase_publish (checked : Option CheckedVisit) :
+    (publish checked).map erase = checked := by
+  cases checked <;> simp [publish, erase]
+
+theorem publish_is_injective (first second : Option CheckedVisit)
+    (same : publish first = publish second) : first = second := by
+  have restored := congrArg (Option.map erase) same
+  simpa only [erase_publish] using restored
+
+theorem no_absent_visit_is_created (checked : Option CheckedVisit) :
+    publish checked = none ↔ checked = none := by
+  cases checked <;> simp [publish]
+
+/-- Any consumer of the old query observes exactly the same value after
+serialization. No execution/readiness predicate is replaced or weakened. -/
+theorem predicates_are_preserved (condition : Option CheckedVisit → Prop)
+    (checked : Option CheckedVisit) :
+    condition ((publish checked).map erase) ↔ condition checked := by
+  rw [erase_publish]
+
+/-- The existing CompactSource theorem supplies the semantic span/arm fact.
+Publishing it does not add the incorrect requirement that an attribution be
+the first message of its selected arm. -/
+theorem left_attributions_share_the_public_visit
+    (start split stop first second : Nat)
+    (firstInside : start ≤ first ∧ first < split)
+    (secondInside : start ≤ second ∧ second < split)
+    (bound : split ≤ stop) :
+    publish (routeKey start split stop first) =
+      publish (routeKey start split stop second) := by
+  exact congrArg publish
+    (left_arm_attributions_retain_the_same_visit_and_side
+      start split stop first second firstInside secondInside bound)
+
+theorem right_attributions_share_the_public_visit
+    (start split stop first second : Nat)
+    (firstInside : split ≤ first ∧ first < stop)
+    (secondInside : split ≤ second ∧ second < stop)
+    (bound : start ≤ split) :
+    publish (routeKey start split stop first) =
+      publish (routeKey start split stop second) := by
+  exact congrArg publish
+    (right_arm_attributions_retain_the_same_visit_and_side
+      start split stop first second firstInside secondInside bound)
+
+/-- Two distinct expanded visit spans cannot collapse merely because they
+refer to the same original source route and choose the same arm. -/
+theorem distinct_spans_remain_distinct
+    (first second : Nat × Nat) (left right : Bool) (different : first ≠ second) :
+    publish (some (first, left)) ≠ publish (some (second, right)) := by
+  intro same
+  have raw := Option.some.inj (publish_is_injective _ _ same)
+  exact different (congrArg Prod.fst raw)
+
+/-- Original route identity is part of a serialized observation key, even
+when two source scopes happen to share the same expanded boundaries. -/
+theorem distinct_scopes_remain_distinct
+    (first second : Nat) (visit : Option CheckedVisit) (different : first ≠ second) :
+    (first, publish visit) ≠ (second, publish visit) := by
+  intro same
+  exact different (congrArg Prod.fst same)
+
+example : publish (routeKey 3 6 9 3) = publish (routeKey 3 6 9 5) ∧ 3 ≠ 5 := by
+  decide
+
+end Hibana.Epf.RouteVisitQuery
+
+namespace Hibana.Epf.PrefixCutProposal
+open EndpointDelegation CompactSource
+
+/-- This flag only controls whether to propose an existing structural cut.
+The resulting path and every captured operation still require the independent
+source/execution checker. No unobserved suffix is added to the capture. -/
+def eligible (allowUnobservedSuffix fits early late : Bool) : Bool :=
+  fits && early && (late || allowUnobservedSuffix)
+
+theorem original_proposal_condition_is_unchanged (fits early late : Bool) :
+    eligible false fits early late = (fits && early && late) := by
+  simp [eligible]
+
+theorem every_original_proposal_remains_eligible (fits early late : Bool)
+    (original : eligible false fits early late = true) :
+    eligible true fits early late = true := by
+  cases fits <;> cases early <;> cases late <;> simp_all [eligible]
+
+theorem a_prefix_only_proposal_still_requires_fit_and_observed_progress
+    (fits early late : Bool) (proposed : eligible true fits early late = true) :
+    fits = true ∧ early = true := by
+  simpa [eligible] using proposed
+
+/-- Zero observed suffix demand does not remove either capacity bound. -/
+theorem no_suffix_observation_has_the_same_exact_capacity_bounds
+    (total before through : Nat) :
+    (before ≤ through ∧ through ≤ total ∧ 0 ≤ total - through) ↔
+      before ≤ through ∧ through ≤ total := by
+  omega
+
+/-- One arm may have an observed sequential prefix while the other arm is
+entirely unobserved. That is still a structural predecessor-closed cut. -/
+theorem one_parallel_arm_prefix_is_a_closed_cut (early later other : Source) :
+    ContinuationCut (.par (.seq early later) other)
+      (fun event => decide (event < early.eventCount)) := by
+  apply parallel_continuation_cut
+  · exact sequence_prefix_is_closed early later
+  · intro before after _ _ _ present
+    have impossible := of_decide_eq_true present
+    simp only [Source.eventCount] at impossible
+    omega
+
+/-- Structural order and occurrence preservation do not require a later
+observation. An unobserved continuation remains source syntax, not a commit. -/
+theorem closed_cut_preserves_the_exact_word_without_suffix_evidence
+    (source : Source) (completed : Nat → Bool) (word : List Nat)
+    (closed : ContinuationCut source completed)
+    (bounded : ∀ event ∈ word, event < source.eventCount)
+    (ordered : word.Pairwise (fun a b => source.before b a = false)) :
+    List.Perm (word.filter completed ++ word.filter (fun event => !completed event)) word ∧
+      (word.filter completed ++ word.filter (fun event => !completed event)).Pairwise
+        (fun a b => source.before b a = false) := by
+  exact ⟨partition_at_continuation_cut_keeps_occurrences completed word,
+    partition_at_continuation_cut_preserves_order source completed word closed bounded ordered⟩
+
+theorem an_all_early_observation_word_does_not_gain_a_suffix
+    {α : Type} (completed : α → Bool) (word : List α)
+    (present : ∀ event ∈ word, completed event = true) :
+    word.filter (fun event => !completed event) = [] := by
+  revert present
+  induction word with
+  | nil => intro _; rfl
+  | cons head tail ih =>
+    intro present
+    have first : completed head = true := present head (by simp)
+    have rest : ∀ event ∈ tail, completed event = true := by
+      intro event member
+      exact present event (List.mem_cons_of_mem head member)
+    simp [first, ih rest]
+
+/-- Abstract only the unchanged final acceptance gate. The checker may include
+source shape, route/actor bindings, custody, admission, acceptances and commits;
+this search wrapper does not replace or weaken any of those predicates. -/
+def firstChecked {α : Type} (check : α → Bool) : List α → Option α
+  | [] => none
+  | candidate :: rest => if check candidate then some candidate else firstChecked check rest
+
+theorem every_returned_proposal_passes_the_unchanged_checker
+    {α : Type} (check : α → Bool) (candidates : List α) (selected : α)
+    (accepted : firstChecked check candidates = some selected) :
+    check selected = true := by
+  induction candidates with
+  | nil => simp [firstChecked] at accepted
+  | cons candidate rest ih =>
+    cases verdict : check candidate with
+    | false =>
+      exact ih (by simpa [firstChecked, verdict] using accepted)
+    | true =>
+      have same : candidate = selected := by
+        simpa [firstChecked, verdict] using accepted
+      simpa [← same] using verdict
+
+theorem every_returned_proposal_is_from_the_supplied_candidates
+    {α : Type} (check : α → Bool) (candidates : List α) (selected : α)
+    (accepted : firstChecked check candidates = some selected) :
+    selected ∈ candidates := by
+  induction candidates with
+  | nil => simp [firstChecked] at accepted
+  | cons candidate rest ih =>
+    cases verdict : check candidate with
+    | false =>
+      exact List.mem_cons_of_mem candidate (ih (by simpa [firstChecked, verdict] using accepted))
+    | true =>
+      have same : candidate = selected := by
+        simpa [firstChecked, verdict] using accepted
+      simp [← same]
+
+theorem checking_appended_proposals_keeps_the_first_success
+    {α : Type} (check : α → Bool) (earlier later : List α) :
+    firstChecked check (earlier ++ later) =
+      match firstChecked check earlier with
+      | some accepted => some accepted
+      | none => firstChecked check later := by
+  induction earlier with
+  | nil => rfl
+  | cons candidate rest ih =>
+    cases verdict : check candidate <;> simp [firstChecked, verdict, ih]
+
+theorem a_successful_original_seed_is_not_replaced
+    {α : Type} (check : α → Bool) (original extra fallback : List α) (selected : α)
+    (accepted : firstChecked check original = some selected) :
+    firstChecked check (original ++ extra ++ fallback) = some selected := by
+  rw [checking_appended_proposals_keeps_the_first_success,
+    checking_appended_proposals_keeps_the_first_success, accepted]
+
+theorem rejected_extra_proposals_leave_the_original_fallback
+    {α : Type} (check : α → Bool) (original extra fallback : List α)
+    (rejected : firstChecked check extra = none) :
+    firstChecked check (original ++ extra ++ fallback) =
+      firstChecked check (original ++ fallback) := by
+  simp only [checking_appended_proposals_keeps_the_first_success]
+  cases firstChecked check original <;> simp [rejected]
+
+end Hibana.Epf.PrefixCutProposal
+
+namespace Hibana.Epf.PrefixOverlapProposal
+open EndpointDelegation CompactSource
+
+/-- This uses the existing retained-roll constructor. It is only a source
+proposal: the final path, actor, custody and execution checks are unchanged. -/
+def proposal {body tail first next ending : Source}
+    (initial : SourceUnfolding (.roll body) first)
+    (reentries : SourceUnfolding (.roll body) next)
+    (continuation : SourceUnfolding tail ending) :
+    SourceUnfolding (.seq (.roll body) tail) (.seq first (.par next ending)) :=
+  .resumeAlongsideContinuation .hole (.seqRight first .hole)
+    (.seq initial continuation) reentries
+
+theorem the_prefix_proposal_uses_the_existing_source_grammar
+    {body tail first next ending : Source}
+    (initial : SourceUnfolding (.roll body) first)
+    (reentries : SourceUnfolding (.roll body) next)
+    (continuation : SourceUnfolding tail ending) :
+    Nonempty (SourceUnfolding (.seq (.roll body) tail)
+      (.seq first (.par next ending))) :=
+  ⟨proposal initial reentries continuation⟩
+
+/-- Proposing overlap reuses the same bodies and continuation. It neither
+creates another visit nor relies on any later capture record. -/
+theorem overlap_and_after_have_identical_occurrence_capacity
+    (first next ending : Source) :
+    (Source.seq first (.par next ending)).eventCount =
+      (Source.seq (.seq first ending) next).eventCount := by
+  simp only [Source.eventCount]
+  omega
+
+theorem overlap_adds_no_order_from_a_reentry_to_the_continuation
+    (next ending : Source) (before after : Nat)
+    (inReentry : before < next.eventCount) :
+    (Source.par next ending).before before (next.eventCount + after) = false := by
+  exact independent_parallel_siblings_have_no_local_order next ending
+    inReentry (by omega)
+
+theorem overlap_adds_no_order_from_the_continuation_to_a_reentry
+    (next ending : Source) (before after : Nat)
+    (inReentry : before < next.eventCount) :
+    (Source.par next ending).before (next.eventCount + after) before = false := by
+  simp only [Source.before]
+  have left : ¬ next.eventCount + after < next.eventCount := by omega
+  have right : ¬ next.eventCount ≤ before := by omega
+  simp [left, right]
+
+theorem the_original_prefix_still_precedes_every_proposed_later_occurrence
+    (first next ending : Source) (before after : Nat)
+    (inPrefix : before < first.eventCount) :
+    (Source.seq first (.par next ending)).before before (first.eventCount + after) = true := by
+  exact sequential_actor_work_precedes_its_continuation first (.par next ending)
+    inPrefix (by omega)
+
+/- PrefixCutProposal already proves that appending a candidate preserves the
+original first success, rejects unchecked candidates, and preserves fallback.
+Those theorems quantify over the complete unchanged checker, so they also
+apply to this existing source constructor without adding an acceptance rule. -/
+end Hibana.Epf.PrefixOverlapProposal
+

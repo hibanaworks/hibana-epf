@@ -1,25 +1,36 @@
 //! Host codecs for the allocation-free source-execution checker.
-use hibana::runtime::tap::TapEvent;
+use hibana::runtime::tap::{self, TapEvent};
 use hibana_epf::{
-    Acceptance, Capture, ExecutionWitness, Protocol, RecordId, RouteChoice, Unfold, Unfolded,
+    Acceptance, AuditError, AuditStorage, Capture, ExecutionStorage, ExecutionWitness, Protocol,
+    RecordId, Unfold, Unfolded, WeaveCut, WeaveCutEvidence, WeaveNode, WeaveSearchStorage,
 };
 use std::{
     fs,
     io::{self, Write},
 };
 
-pub(super) fn audit(args: Vec<String>) -> Result<(), String> {
-    use hibana_epf::{AuditStorage, ExecutionStorage};
+use hibana_epf::host::{ExecutionEvidence, try_filled};
+
+pub(super) fn audit(mut args: Vec<String>) -> Result<(), String> {
+    // The optional output names a concrete checked artifact. It is decoded
+    // from the saved bytes and independently rechecked before success output.
+    let output = if args.len() >= 2 && args[args.len() - 2] == "--witness" {
+        let path = args.pop().unwrap();
+        args.pop();
+        Some(path)
+    } else {
+        None
+    };
     if args.len() < 5 || !(args.len() - 3).is_multiple_of(2) {
-        return Err("usage: hibana-epf audit PROTOCOL.bin SESSION DERIVATION_CAPACITY CAPTURE.bin CHECKPOINT [CAPTURE.bin CHECKPOINT ...]".into());
+        return Err("usage: hibana-epf audit PROTOCOL.bin SESSION DERIVATION_CAPACITY CAPTURE.bin CHECKPOINT [CAPTURE.bin CHECKPOINT ...] [--witness WITNESS.bin]".into());
     }
     let compiled = records(&args[0])?;
     let session = args[1].parse::<u32>().map_err(|_| "invalid session")?;
     let capacity = args[2]
         .parse::<usize>()
         .map_err(|_| "invalid derivation capacity")?;
-    let inputs = inputs(&args[3..])?;
-    let captures = captures(&inputs)?;
+    let input = inputs(&args[3..])?;
+    let captures = captures(&input)?;
     let mut source_storage =
         vec![0; Protocol::workspace_len(&compiled).map_err(|e| format!("protocol: {e:?}"))?];
     let protocol =
@@ -49,11 +60,37 @@ pub(super) fn audit(args: Vec<String>) -> Result<(), String> {
         };
         count
     ];
-    let mut workspace = std::vec![0; protocol
-            .audit_workspace_len(&captures, capacity)
-            .map_err(|e| format!("audit: {e:?}"))?];
-    let checked = protocol
-        .audit(
+    let mut prospective = vec![
+        Unfold::Source;
+        protocol
+            .prospective_unfolding_capacity(capacity)
+            .map_err(|e| format!("query proof storage: {e:?}"))?
+    ];
+    let mut expanded_slots = compiled
+        .iter()
+        .filter(|row| row.id() == tap::PROJECTED_SOURCE)
+        .count();
+    loop {
+        let size = protocol
+            .weave_storage_capacity(expanded_slots)
+            .map_err(|e| format!("finite-order storage: {e:?}"))?;
+        let mut nodes = try_filled(size.nodes, WeaveNode::Original(0))?;
+        let mut cuts = try_filled(
+            size.cuts,
+            WeaveCut {
+                scope: 0,
+                anchor: 0,
+            },
+        )?;
+        let mut evidence = try_filled(size.cuts, WeaveCutEvidence::new())?;
+        let mut geometry = try_filled(size.geometry, 0)?;
+        let mut workspace = try_filled(
+            protocol
+                .weave_audit_workspace_len(&captures, capacity, expanded_slots)
+                .map_err(|e| format!("audit: {e:?}"))?,
+            0,
+        )?;
+        let checked = match protocol.audit_with_weaves(
             &captures,
             AuditStorage {
                 unfolding: &mut unfolding,
@@ -63,12 +100,44 @@ pub(super) fn audit(args: Vec<String>) -> Result<(), String> {
                     order: &mut order,
                     occurrences: &mut occurrences,
                     acceptances: &mut acceptances,
+                    prospective_unfolding: &mut prospective,
                 },
             },
+            WeaveSearchStorage {
+                event_capacity: expanded_slots,
+                nodes: &mut nodes,
+                cuts: &mut cuts,
+                evidence: &mut evidence,
+                geometry: &mut geometry,
+            },
             &mut workspace,
-        )
-        .map_err(|e| format!("no dynamic audit certificate: {e:?}"))?;
-    write_execution(checked.path().unfolding(), checked.execution())
+        ) {
+            Ok(checked) => checked,
+            Err(AuditError::ExpandedCapacity { required, actual }) if required > actual => {
+                // The independently checked candidate supplies its exact
+                // size. This does not increase the finite derivation budget
+                // or turn missing capacity/exhaustion into an audit.
+                expanded_slots = required;
+                continue;
+            }
+            Err(error) => return Err(format!("no dynamic audit certificate: {error:?}")),
+        };
+        if let Some(output) = output.as_deref() {
+            let bytes = ExecutionEvidence::from_audit(&checked).encode()?;
+            // A new evidence file must not overwrite a source, capture, or prior
+            // witness, including an alias to one of those existing files.
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|e| format!("{output}: {e}"))?;
+            let saved = fs::read(output).map_err(|e| format!("{output}: {e}"))?;
+            let decoded = ExecutionEvidence::decode(&saved)?;
+            decoded.check(protocol, &captures)?;
+        }
+        return write_execution(checked.path().unfolding(), checked.execution());
+    }
 }
 
 fn records(path: &str) -> Result<Vec<TapEvent>, String> {
@@ -100,191 +169,22 @@ fn captures(inputs: &[(Vec<TapEvent>, u32)]) -> Result<Vec<Capture<'_>>, String>
         .collect()
 }
 
-/// Check an untrusted, finite witness without searching for another one.
+/// Check an untrusted finite witness without searching for another one.
 pub(super) fn check(args: Vec<String>) -> Result<(), String> {
     if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
         return Err("usage: hibana-epf check PROTOCOL.bin WITNESS.bin CAPTURE.bin CHECKPOINT [CAPTURE.bin CHECKPOINT ...]".into());
     }
     let compiled = records(&args[0])?;
     let bytes = fs::read(&args[1]).map_err(|e| format!("{}: {e}", args[1]))?;
-    let candidate = Candidate::decode(&bytes)?;
-    let inputs = inputs(&args[2..])?;
-    let captures = captures(&inputs)?;
-    let mut protocol_storage =
+    let candidate = ExecutionEvidence::decode(&bytes)?;
+    let input = inputs(&args[2..])?;
+    let captures = captures(&input)?;
+    let mut storage =
         vec![0; Protocol::workspace_len(&compiled).map_err(|e| format!("protocol: {e:?}"))?];
     let protocol =
-        Protocol::new(&compiled, &mut protocol_storage).map_err(|e| format!("protocol: {e:?}"))?;
-    let mut unfolding_storage = vec![0; Protocol::unfolding_workspace_len(&candidate.unfolding)];
-    let unfolding = protocol
-        .unfolding(&candidate.unfolding, &mut unfolding_storage)
-        .map_err(|e| format!("unfolding: {e:?}"))?;
-    let mut path_storage = vec![
-        0;
-        unfolding
-            .path_workspace_len()
-            .map_err(|e| format!("path: {e:?}"))?
-    ];
-    let path = unfolding
-        .select(&candidate.choices, &mut path_storage)
-        .map_err(|e| format!("path: {e:?}"))?;
-    let witness = ExecutionWitness {
-        session: candidate.session,
-        order: &candidate.order,
-        occurrences: &candidate.occurrences,
-        acceptances: &candidate.acceptances,
-    };
-    let mut workspace = vec![
-        0;
-        path.execution_workspace_len(&captures, &witness)
-            .map_err(|e| format!("execution: {e:?}"))?
-    ];
-    path.check_execution(&captures, &witness, &mut workspace)
-        .map_err(|e| format!("execution: {e:?}"))?;
-    write_execution(unfolding, &witness)
+        Protocol::new(&compiled, &mut storage).map_err(|e| format!("protocol: {e:?}"))?;
+    candidate.with_checked(protocol, &captures, write_execution)
 }
-
-// Big-endian host evidence format, version 2: magic, session:u32, four u64
-// counts; then six-u64 unfolding rows and three-u64 choice/order/acceptance
-// rows. An absent occurrence is u64::MAX. Counts must exactly fit the file.
-// This codec grants no authority; the library checks every proposed relation.
-struct Candidate {
-    session: u32,
-    unfolding: Vec<Unfold>,
-    choices: Vec<RouteChoice>,
-    order: Vec<RecordId>,
-    occurrences: Vec<Option<usize>>,
-    acceptances: Vec<Acceptance>,
-}
-
-impl Candidate {
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 44 || &bytes[..8] != b"HEPC\0\0\0\x02" {
-            return Err("invalid execution-witness header".into());
-        }
-        let session = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
-        let word = |offset| u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
-        let number = |value| {
-            usize::try_from(value).map_err(|_| "witness integer exceeds this target".to_owned())
-        };
-        let counts = [
-            number(word(12))?,
-            number(word(20))?,
-            number(word(28))?,
-            number(word(36))?,
-        ];
-        let length =
-            counts
-                .iter()
-                .zip([48usize, 24, 24, 24])
-                .try_fold(44usize, |total, (count, stride)| {
-                    count
-                        .checked_mul(stride)
-                        .and_then(|size| total.checked_add(size))
-                });
-        if length != Some(bytes.len()) {
-            return Err("witness counts do not match its complete byte length".into());
-        }
-        let mut offset = 44;
-        let mut row = |width: usize| {
-            let start = offset;
-            offset += 8 * width;
-            (start..offset).step_by(8).map(word).collect::<Vec<_>>()
-        };
-        let mut unfolding = Vec::with_capacity(counts[0]);
-        for _ in 0..counts[0] {
-            let values = row(6);
-            let [tag, a, b, c, d, e] = values[..] else {
-                unreachable!()
-            };
-            unfolding.push(match tag {
-                0 if values[1..].iter().all(|&value| value == 0) => Unfold::Source,
-                1..=6 if values[3..].iter().all(|&value| value == 0) => {
-                    let children = [number(a)?, number(b)?];
-                    match tag {
-                        1 => Unfold::Sequence(children),
-                        2 => Unfold::Parallel(children),
-                        3 => Unfold::Choice(children),
-                        4 if b == 0 => Unfold::Once(children[0]),
-                        5 => Unfold::More(children),
-                        6 => Unfold::Independent(children),
-                        _ => return Err("invalid unfolding row".into()),
-                    }
-                }
-                7..=9 => {
-                    let retained = u16::try_from(a).map_err(|_| "invalid retained scope")?;
-                    match tag {
-                        7 if [d, e] == [0; 2] => Unfold::After {
-                            retained,
-                            earlier: number(b)?,
-                            next: number(c)?,
-                        },
-                        8 => Unfold::Alongside {
-                            retained,
-                            earlier: number(b)?,
-                            next: number(c)?,
-                            focus: [number(d)?, number(e)?],
-                        },
-                        9 => Unfold::Before {
-                            retained,
-                            earlier: number(b)?,
-                            next: number(c)?,
-                            focus: [number(d)?, number(e)?],
-                        },
-                        _ => return Err("invalid unfolding row".into()),
-                    }
-                }
-                _ => return Err("invalid unfolding row".into()),
-            });
-        }
-        let mut choices = Vec::with_capacity(counts[1]);
-        for _ in 0..counts[1] {
-            let values = row(3);
-            let right = match values[2] {
-                0 => false,
-                1 => true,
-                _ => return Err("invalid choice arm".into()),
-            };
-            choices.push(RouteChoice {
-                span: [number(values[0])?, number(values[1])?],
-                right,
-            });
-        }
-        let mut order = Vec::with_capacity(counts[2]);
-        let mut occurrences = Vec::with_capacity(counts[2]);
-        for _ in 0..counts[2] {
-            let values = row(3);
-            order.push(RecordId {
-                producer: number(values[0])?,
-                ordinal: number(values[1])?,
-            });
-            occurrences.push(if values[2] == u64::MAX {
-                None
-            } else {
-                Some(number(values[2])?)
-            });
-        }
-        let mut acceptances = Vec::with_capacity(counts[3]);
-        for _ in 0..counts[3] {
-            let values = row(3);
-            acceptances.push(Acceptance {
-                first_poll: RecordId {
-                    producer: number(values[0])?,
-                    ordinal: number(values[1])?,
-                },
-                before: number(values[2])?,
-            });
-        }
-        Ok(Self {
-            session,
-            unfolding,
-            choices,
-            order,
-            occurrences,
-            acceptances,
-        })
-    }
-}
-
 fn write_execution(
     source: Unfolded<'_, '_>,
     execution: &ExecutionWitness<'_>,

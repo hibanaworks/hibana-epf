@@ -367,3 +367,96 @@ fn malformed_section_fields_and_actor_references_cannot_publish_a_protocol() {
         );
     }
 }
+
+#[test]
+fn version_two_roll_minimum_metadata_is_paired_and_keeps_original_actor_bindings() {
+    let plain = g::send::<0, 1, g::Msg<71, ()>>().roll();
+    type Loan<'r> = g::Msg<72, Endpoint<'r, 9>>;
+    let owned = g::seq(
+        g::send::<0, 2, Loan>(),
+        g::seq(
+            g::send::<9, 1, g::Msg<73, ()>>(),
+            g::send::<1, 9, g::Msg<74, ()>>(),
+        )
+        .roll(),
+    );
+    for original in [
+        tap::projected(&project::<0>(&plain)).collect::<Vec<_>>(),
+        tap::projected(&project::<0>(&owned)).collect::<Vec<_>>(),
+    ] {
+        // This is an isolated static codec fixture. The current public min0
+        // projection remains gated; no nullable execution is claimed here.
+        check_snapshot(&original);
+        assert!(matches!(original[0].ts(), 1 | 0x1_0001));
+        let mut nullable = original.clone();
+        nullable[0] = word(nullable[0], 0, (original[0].ts() & 0x1_0000) | 2);
+        // Version selection is derived from the complete typed source. A
+        // header-only upgrade cannot claim a nullable scope that is absent.
+        assert!(matches!(
+            Protocol::new(&nullable, &mut vec![0; 2 * nullable.len()]),
+            Err(ProtocolError::Record { index: 0 })
+        ));
+        let markers = nullable
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                (row.id() == tap::PROJECTED_SCOPE && row.causal_key() >> 13 == 1).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(markers.len(), 2);
+        for &index in &markers {
+            nullable[index] = word(nullable[index], 12, nullable[index].arg1() | 8);
+        }
+        check_snapshot(&nullable);
+        for (index, row) in original.iter().enumerate() {
+            if index != 0 && !markers.contains(&index) {
+                assert_eq!(nullable[index], *row, "static row {index} changed");
+            }
+        }
+        let cases = [
+            (0, 0, original[0].ts()),
+            (0, 0, 3 | (original[0].ts() & 0x1_0000)),
+            (markers[0], 12, 0),
+            (markers[1], 12, 2),
+            (markers[0], 12, 9),
+            (markers[0], 12, 12),
+            (markers[0], 12, 24),
+        ];
+        for (index, offset, value) in cases {
+            let mut corrupted = nullable.clone();
+            corrupted[index] = word(corrupted[index], offset, value);
+            assert!(
+                matches!(
+                    Protocol::new(&corrupted, &mut vec![0; 2 * corrupted.len()]),
+                    Err(ProtocolError::Record { .. })
+                ),
+                "accepted nullable metadata corruption index={index} value={value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nullable_marker_bit_is_rejected_on_route_and_parallel_scopes() {
+    let source = g::par(
+        g::route(
+            g::send::<0, 1, g::Msg<81, ()>>(),
+            g::send::<0, 1, g::Msg<82, ()>>(),
+        ),
+        g::send::<2, 3, g::Msg<83, ()>>(),
+    );
+    let original = tap::projected(&project::<0>(&source)).collect::<Vec<_>>();
+    check_snapshot(&original);
+    for (index, row) in original.iter().enumerate() {
+        if row.id() != tap::PROJECTED_SCOPE {
+            continue;
+        }
+        let mut corrupted = original.clone();
+        corrupted[0] = word(corrupted[0], 0, (original[0].ts() & 0x1_0000) | 2);
+        corrupted[index] = word(*row, 12, row.arg1() | 8);
+        assert!(matches!(
+            Protocol::new(&corrupted, &mut vec![0; 2 * corrupted.len()]),
+            Err(ProtocolError::Record { index: rejected }) if rejected == index
+        ));
+    }
+}

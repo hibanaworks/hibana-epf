@@ -141,7 +141,7 @@ impl Protocol<'_> {
                 let result = current.causal_key() as u8;
                 let valid = if current.id() == tap::RESOLVER_AUDIT {
                     choice.arg1() == u32::from(current.arg1() as u16) + 1
-                        && matches!(result, 0 | 1 | 255)
+                        && matches!(result, 0 | 1 | 254 | 255)
                 } else {
                     current.arg1() as u16 <= 1
                         && matches!(result, 1..=3)

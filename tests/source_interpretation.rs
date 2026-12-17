@@ -135,6 +135,10 @@ fn a_grafted_incoming_selection_keeps_its_completed_anchor_without_enabling_a_se
         let result = path.interpret(
             &captures,
             ExecutionStorage {
+                prospective_unfolding: &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
                 session: 1,
                 observed_producers: &[0; 16],
                 order: &mut order,
@@ -146,8 +150,16 @@ fn a_grafted_incoming_selection_keeps_its_completed_anchor_without_enabling_a_se
         if mutation == 0 {
             let witness = result.unwrap();
             assert_eq!(witness.occurrences[9], Some(2));
-            path.check_execution(&captures, &witness, &mut scratch)
-                .unwrap();
+            path.check_execution(
+                &captures,
+                &witness,
+                &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
+                &mut scratch,
+            )
+            .unwrap();
         } else {
             assert!(
                 matches!(
@@ -261,6 +273,11 @@ fn repeated_resets_keep_the_next_uncommitted_visit_across_producers() {
                 .interpret(
                     &captures,
                     ExecutionStorage {
+                        prospective_unfolding: &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity()
+                                .unwrap()
+                        ],
                         session: 1,
                         observed_producers: &preference,
                         order: &mut order,
@@ -270,8 +287,16 @@ fn repeated_resets_keep_the_next_uncommitted_visit_across_producers() {
                     &mut scratch,
                 )
                 .unwrap();
-            path.check_execution(&captures, &witness, &mut scratch)
-                .unwrap();
+            path.check_execution(
+                &captures,
+                &witness,
+                &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
+                &mut scratch,
+            )
+            .unwrap();
             let mut changed = witness.occurrences.to_vec();
             let reset = witness
                 .order
@@ -293,6 +318,10 @@ fn repeated_resets_keep_the_next_uncommitted_visit_across_producers() {
                         occurrences: &changed,
                         ..witness
                     },
+                    &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
                     &mut scratch,
                 )
                 .is_err()
@@ -370,6 +399,10 @@ fn a_next_commit_preference_does_not_remove_an_earlier_route_candidate() {
         .interpret(
             &captures,
             ExecutionStorage {
+                prospective_unfolding: &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
                 session: 1,
                 observed_producers: &[0; 7],
                 order: &mut order,
@@ -383,8 +416,13 @@ fn a_next_commit_preference_does_not_remove_an_earlier_route_candidate() {
     // but this route can only name event 0. The original domain remains.
     assert_eq!(witness.occurrences[4], Some(0));
     assert_eq!(witness.occurrences[5], Some(2));
-    path.check_execution(&captures, &witness, &mut scratch)
-        .unwrap();
+    path.check_execution(
+        &captures,
+        &witness,
+        &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+        &mut scratch,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -458,6 +496,10 @@ fn a_future_send_hint_outside_the_route_preserves_its_earlier_candidate() {
         .interpret(
             &captures,
             ExecutionStorage {
+                prospective_unfolding: &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
                 session: 1,
                 observed_producers: &[0; 7],
                 order: &mut order,
@@ -471,8 +513,13 @@ fn a_future_send_hint_outside_the_route_preserves_its_earlier_candidate() {
     // That hint is not a route member; the complete domain still finds 0.
     assert_eq!(witness.occurrences[0], Some(0));
     assert_eq!(witness.occurrences[1], Some(2));
-    path.check_execution(&captures, &witness, &mut scratch)
-        .unwrap();
+    path.check_execution(
+        &captures,
+        &witness,
+        &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+        &mut scratch,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -517,6 +564,10 @@ fn arrival_order_prefers_independent_steps_and_rejects_invalid_inventory() {
             .interpret(
                 &captures,
                 ExecutionStorage {
+                    prospective_unfolding: &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
                     session: 1,
                     observed_producers: &observations,
                     order: &mut order,
@@ -527,14 +578,23 @@ fn arrival_order_prefers_independent_steps_and_rejects_invalid_inventory() {
             )
             .unwrap();
         assert_eq!(witness.order[0].producer, observations[0]);
-        path.check_execution(&captures, &witness, &mut scratch)
-            .unwrap();
+        path.check_execution(
+            &captures,
+            &witness,
+            &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+            &mut scratch,
+        )
+        .unwrap();
     }
     for observations in [&[0][..], &[0, 0], &[0, 2], &[0, 1, 0]] {
         assert!(matches!(
             path.interpret(
                 &captures,
                 ExecutionStorage {
+                    prospective_unfolding: &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
                     session: 1,
                     observed_producers: observations,
                     order: &mut order,
@@ -561,6 +621,10 @@ fn arrival_order_prefers_independent_steps_and_rejects_invalid_inventory() {
         .interpret(
             &captures,
             ExecutionStorage {
+                prospective_unfolding: &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
                 session: 1,
                 observed_producers: &[1, 0, 0],
                 order: &mut order,
@@ -578,8 +642,13 @@ fn arrival_order_prefers_independent_steps_and_rejects_invalid_inventory() {
             .collect::<Vec<_>>(),
         [0, 1, 0]
     );
-    path.check_execution(&captures, &witness, &mut scratch)
-        .unwrap();
+    path.check_execution(
+        &captures,
+        &witness,
+        &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+        &mut scratch,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -634,6 +703,12 @@ fn equivalent_choice_attributions_keep_the_same_source_suffix() {
     ];
     for query in [0, 1] {
         for selection in [0, 1] {
+            assert_eq!(
+                path.route_visit(query, scope)
+                    .map(|visit| (visit.span, visit.right)),
+                Some(([0, 4], false)),
+                "head and interior attributions identify the same checked visit"
+            );
             let occurrences = [Some(query), Some(selection)];
             let witness = ExecutionWitness {
                 session: 1,
@@ -642,8 +717,16 @@ fn equivalent_choice_attributions_keep_the_same_source_suffix() {
                 acceptances: &[],
             };
             let mut scratch = vec![0; path.execution_workspace_len(&captures, &witness).unwrap()];
-            path.check_execution(&captures, &witness, &mut scratch)
-                .unwrap();
+            path.check_execution(
+                &captures,
+                &witness,
+                &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
+                &mut scratch,
+            )
+            .unwrap();
         }
     }
     // The suffix contradicts the committed Left visit. Changing the earlier
@@ -678,6 +761,10 @@ fn equivalent_choice_attributions_keep_the_same_source_suffix() {
         path.interpret(
             &captures,
             ExecutionStorage {
+                prospective_unfolding: &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
                 session: 1,
                 observed_producers: &observed_producers,
                 order: &mut order,
@@ -720,11 +807,11 @@ fn prefix_choice_pruning_preserves_every_small_checked_attribution() {
         }];
         let path = source.select(&choices, &mut bindings).unwrap();
         for length in 0..=3 {
-            for mut sequence in 0..6usize.pow(length) {
+            for mut sequence in 0..8usize.pow(length) {
                 let records: Vec<_> = (0..length)
                     .map(|ordinal| {
-                        let kind = sequence % 6;
-                        sequence /= 6;
+                        let kind = sequence % 8;
+                        sequence /= 8;
                         let arm = (kind % 2) as u8;
                         match kind / 2 {
                             0 => record(
@@ -739,12 +826,18 @@ fn prefix_choice_pruning_preserves_every_small_checked_attribution() {
                                 2,
                                 u32::from(scope) << 16 | u32::from(arm),
                             ),
-                            _ => record(
+                            2 => record(
                                 ordinal as usize,
                                 tap::SEND_POLL,
                                 7,
                                 ((snapshot[2 + usize::from(arm)].arg0() >> 8) & 0xff) << 16
                                     | u32::from(arm),
+                            ),
+                            _ => record(
+                                ordinal as usize,
+                                tap::RESOLVER_AUDIT,
+                                254 + arm,
+                                u32::from(scope) << 16 | 77,
                             ),
                         }
                     })
@@ -768,7 +861,15 @@ fn prefix_choice_pruning_preserves_every_small_checked_attribution() {
                         acceptances: &[],
                     };
                     expected |= path
-                        .check_execution(&captures, &witness, &mut scratch)
+                        .check_execution(
+                            &captures,
+                            &witness,
+                            &mut vec![
+                                hibana_epf::Unfold::Source;
+                                path.prospective_unfolding_capacity().unwrap()
+                            ],
+                            &mut scratch,
+                        )
                         .is_ok();
                 }
                 let observations = vec![0; records.len()];
@@ -777,6 +878,11 @@ fn prefix_choice_pruning_preserves_every_small_checked_attribution() {
                 let actual = path.interpret(
                     &captures,
                     ExecutionStorage {
+                        prospective_unfolding: &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity()
+                                .unwrap()
+                        ],
                         session: 1,
                         observed_producers: &observations,
                         order: &mut output,
@@ -791,15 +897,23 @@ fn prefix_choice_pruning_preserves_every_small_checked_attribution() {
                     "length={length}, selected_right={right}, records={records:?}"
                 );
                 if let Ok(witness) = actual {
-                    path.check_execution(&captures, &witness, &mut scratch)
-                        .unwrap();
+                    path.check_execution(
+                        &captures,
+                        &witness,
+                        &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity().unwrap()
+                        ],
+                        &mut scratch,
+                    )
+                    .unwrap();
                     accepted += 1;
                 }
                 checked += 1;
             }
         }
     }
-    assert_eq!(checked, 518);
+    assert_eq!(checked, 1170);
     assert!(accepted > 0 && accepted < checked);
 }
 
@@ -859,56 +973,80 @@ fn a_committed_route_selection_cannot_name_an_unselected_query_occurrence() {
         };
         let mut workspace = vec![0; path.execution_workspace_len(&captures, &witness).unwrap()];
         assert_eq!(
-            path.check_execution(&captures, &witness, &mut workspace)
-                .is_ok(),
+            path.check_execution(
+                &captures,
+                &witness,
+                &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
+                &mut workspace
+            )
+            .is_ok(),
             accepted
         );
     }
-    let records = [
-        records[0],
-        records[1],
-        record(2, tap::RESOLVER_AUDIT, 1, u32::from(scope) << 16 | 77),
-    ];
-    let captures = [Capture::new(&records, Some(3)).unwrap()];
-    let order = [
-        order[0],
-        order[1],
-        RecordId {
-            producer: 0,
-            ordinal: 2,
-        },
-    ];
-    let occurrences = [Some(0), Some(0), Some(1)];
-    let witness = ExecutionWitness {
-        session: 1,
-        order: &order,
-        occurrences: &occurrences,
-        acceptances: &[],
-    };
-    let mut workspace = vec![0; path.execution_workspace_len(&captures, &witness).unwrap()];
-    assert!(
-        path.check_execution(&captures, &witness, &mut workspace)
-            .is_err()
-    );
-    // Prefix readiness alone cannot reject a later contradictory resolver
-    // decision: the final checker must retain the earlier committed choice.
-    workspace.resize(path.interpretation_workspace_len(&captures).unwrap(), 0);
-    let mut inferred = order;
-    let mut occurrences = [None; 3];
-    assert!(matches!(
-        path.interpret(
-            &captures,
-            ExecutionStorage {
-                session: 1,
-                observed_producers: &[0; 3],
-                order: &mut inferred,
-                occurrences: &mut occurrences,
-                acceptances: &mut [],
+    // A temporary refusal cannot follow a live selection even when its query
+    // names that selected arm. A contradictory ordinary decision remains bad.
+    for (result, query) in [(1, 1), (254, 0), (254, 1)] {
+        let records = [
+            records[0],
+            records[1],
+            record(2, tap::RESOLVER_AUDIT, result, u32::from(scope) << 16 | 77),
+        ];
+        let captures = [Capture::new(&records, Some(3)).unwrap()];
+        let order = [
+            order[0],
+            order[1],
+            RecordId {
+                producer: 0,
+                ordinal: 2,
             },
-            &mut workspace,
-        ),
-        Err(hibana_epf::InterpretationError::NoInterpretation)
-    ));
+        ];
+        let occurrences = [Some(0), Some(0), Some(query)];
+        let witness = ExecutionWitness {
+            session: 1,
+            order: &order,
+            occurrences: &occurrences,
+            acceptances: &[],
+        };
+        let mut workspace = vec![0; path.execution_workspace_len(&captures, &witness).unwrap()];
+        assert!(
+            path.check_execution(
+                &captures,
+                &witness,
+                &mut vec![
+                    hibana_epf::Unfold::Source;
+                    path.prospective_unfolding_capacity().unwrap()
+                ],
+                &mut workspace
+            )
+            .is_err()
+        );
+        // Prefix readiness alone cannot reject a later contradictory resolver
+        // decision: the final checker must retain the earlier committed choice.
+        workspace.resize(path.interpretation_workspace_len(&captures).unwrap(), 0);
+        let mut inferred = order;
+        let mut occurrences = [None; 3];
+        assert!(matches!(
+            path.interpret(
+                &captures,
+                ExecutionStorage {
+                    prospective_unfolding: &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
+                    session: 1,
+                    observed_producers: &[0; 3],
+                    order: &mut inferred,
+                    occurrences: &mut occurrences,
+                    acceptances: &mut [],
+                },
+                &mut workspace,
+            ),
+            Err(hibana_epf::InterpretationError::NoInterpretation)
+        ));
+    }
 }
 
 #[test]
@@ -1005,8 +1143,13 @@ fn interleaved_captures_resolve_open_call_completion_without_a_static_fifo_order
     };
     let mut reference_workspace =
         vec![0; path.execution_workspace_len(&captures, &reference).unwrap()];
-    path.check_execution(&captures, &reference, &mut reference_workspace)
-        .unwrap();
+    path.check_execution(
+        &captures,
+        &reference,
+        &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+        &mut reference_workspace,
+    )
+    .unwrap();
     for captures in [captures, [captures[2], captures[1], captures[0]]] {
         let observed_producers: Vec<_> = captures
             .iter()
@@ -1031,6 +1174,10 @@ fn interleaved_captures_resolve_open_call_completion_without_a_static_fifo_order
             .interpret(
                 &captures,
                 ExecutionStorage {
+                    prospective_unfolding: &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
                     session: 1,
                     observed_producers: &observed_producers,
                     order: &mut order,
@@ -1042,8 +1189,13 @@ fn interleaved_captures_resolve_open_call_completion_without_a_static_fifo_order
             .unwrap();
         assert_eq!(witness.acceptances.len(), 2);
         assert_eq!(witness.order.len(), 6);
-        path.check_execution(&captures, &witness, &mut workspace)
-            .unwrap();
+        path.check_execution(
+            &captures,
+            &witness,
+            &mut vec![hibana_epf::Unfold::Source; path.prospective_unfolding_capacity().unwrap()],
+            &mut workspace,
+        )
+        .unwrap();
     }
 }
 
@@ -1152,7 +1304,15 @@ fn finite_attribution_search_matches_enumeration_of_every_small_assignment() {
                         acceptances: &[],
                     };
                     expected |= path
-                        .check_execution(&[capture], &witness, &mut workspace)
+                        .check_execution(
+                            &[capture],
+                            &witness,
+                            &mut vec![
+                                hibana_epf::Unfold::Source;
+                                path.prospective_unfolding_capacity().unwrap()
+                            ],
+                            &mut workspace,
+                        )
                         .is_ok();
                 }
                 let mut occurrences = vec![None; records.len()];
@@ -1168,6 +1328,11 @@ fn finite_attribution_search_matches_enumeration_of_every_small_assignment() {
                 let actual = path.interpret(
                     &[capture],
                     ExecutionStorage {
+                        prospective_unfolding: &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity()
+                                .unwrap()
+                        ],
                         session: 1,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -1183,8 +1348,16 @@ fn finite_attribution_search_matches_enumeration_of_every_small_assignment() {
                 );
                 if let Ok(witness) = actual {
                     assert_eq!(witness.order, order);
-                    path.check_execution(&[capture], &witness, &mut workspace)
-                        .unwrap();
+                    path.check_execution(
+                        &[capture],
+                        &witness,
+                        &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity().unwrap()
+                        ],
+                        &mut workspace,
+                    )
+                    .unwrap();
                     successful += 1;
                 }
             }
@@ -1287,7 +1460,15 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
                     acceptances: &acceptances,
                 };
                 if path
-                    .check_execution(&captures, &witness, &mut workspace)
+                    .check_execution(
+                        &captures,
+                        &witness,
+                        &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity().unwrap()
+                        ],
+                        &mut workspace,
+                    )
                     .is_ok()
                 {
                     valid_orders.push(order);
@@ -1312,6 +1493,11 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
                 let result = path.interpret(
                     &captures,
                     ExecutionStorage {
+                        prospective_unfolding: &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity()
+                                .unwrap()
+                        ],
                         session: 1,
                         observed_producers: observations,
                         order: &mut order,
@@ -1328,8 +1514,16 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
                 } else {
                     let witness = result.unwrap();
                     assert!(valid_orders.iter().any(|order| order == witness.order));
-                    path.check_execution(&captures, &witness, &mut workspace)
-                        .unwrap();
+                    path.check_execution(
+                        &captures,
+                        &witness,
+                        &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity().unwrap()
+                        ],
+                        &mut workspace,
+                    )
+                    .unwrap();
                 }
             }
             let mut short = [RecordId {
@@ -1340,6 +1534,11 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
                 path.interpret(
                     &captures,
                     ExecutionStorage {
+                        prospective_unfolding: &mut vec![
+                            hibana_epf::Unfold::Source;
+                            path.prospective_unfolding_capacity()
+                                .unwrap()
+                        ],
                         session: 1,
                         observed_producers: &[0, 0, 0, 1, 1, 1],
                         order: &mut short,
@@ -1382,6 +1581,10 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
             let result = path.interpret(
                 &padded,
                 ExecutionStorage {
+                    prospective_unfolding: &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
                     session: 1,
                     observed_producers: &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2],
                     order: &mut order,
@@ -1401,8 +1604,16 @@ fn causal_order_search_matches_every_interleaving_and_rejects_an_early_reply() {
                         .count(),
                     4
                 );
-                path.check_execution(&padded, &witness, &mut workspace)
-                    .unwrap();
+                path.check_execution(
+                    &padded,
+                    &witness,
+                    &mut vec![
+                        hibana_epf::Unfold::Source;
+                        path.prospective_unfolding_capacity().unwrap()
+                    ],
+                    &mut workspace,
+                )
+                .unwrap();
             }
         }
     }

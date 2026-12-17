@@ -1,7 +1,10 @@
 //! Check finite source unfoldings without enumerating a fixed catalogue of visits.
 use super::{Layout, PathError, Protocol, SourcePath};
 
+pub(super) mod first;
 pub(super) mod generate;
+pub(super) mod prospective;
+pub(in crate::protocol) mod weave;
 
 /// One postorder step of a proposed finite source unfolding.
 ///
@@ -13,6 +16,10 @@ pub enum Unfold {
     /// Borrow this compiled subtree, taking one copy of each nested roll.
     /// Its messages and constructor structure are read directly from `Protocol`.
     Source,
+    /// Keep the positive source-body layout of an explicitly nullable roll,
+    /// selecting no operation, transfer, route decision or visit credit.
+    /// These immutable slots are padding, not an earlier completed visit.
+    Dormant,
     /// Preserve a source sequence.
     Sequence([usize; 2]),
     /// Preserve a parallel composition.
@@ -304,6 +311,101 @@ impl LiftedChoice {
 }
 
 impl<'p> Protocol<'p> {
+    /// Original literal order from the already checked scope groups. Neither
+    /// a selected route nor an unfolded/woven occurrence changes this relation.
+    /// EPFOriginalScopeOrder derives the complete scan from Source constructors.
+    pub(super) fn original_before(&self, first: usize, second: usize) -> bool {
+        if first >= second {
+            return false;
+        }
+        let layout = Layout::checked(*self);
+        if second >= layout.sources.len() {
+            // Preserve the original helper's complete out-of-range behavior.
+            return layout.source_before(
+                *self,
+                Region {
+                    start: 0,
+                    end: layout.sources.len(),
+                    first: 0,
+                    last: layout.scopes.len(),
+                    rolled: false,
+                },
+                first,
+                second,
+            );
+        }
+        let mut group = 0;
+        while group < self.scope_index.len() {
+            let entry = self.records[self.scope_index[group]];
+            let kind = entry.causal_key() >> 13;
+            // Protocol::new checked every complete group and its exact tags.
+            let count = match kind {
+                0 => 4,
+                1 => 2,
+                2 => 3,
+                _ => unreachable!("checked original scope kind"),
+            };
+            if kind != 1 {
+                let split = self.records[self.scope_index[group + 1]].arg0() as usize;
+                let end = self.records[self.scope_index[group + count - 1]].arg0() as usize;
+                if entry.arg0() as usize <= first
+                    && first < split
+                    && split <= second
+                    && second < end
+                {
+                    return false;
+                }
+            }
+            group += count;
+        }
+        true
+    }
+
+    /// Derive every logical first sender from the checked source tree. The
+    /// canonical controller byte is only one such sender when views share an
+    /// actor. Sequential suffixes and receive-only participants are excluded.
+    /// Walking toward one source event is iterative and uses no extra storage.
+    pub(super) fn source_route_controller_view(&self, key: u16, view: u8) -> bool {
+        if key >> 13 != 0 {
+            return false;
+        }
+        let Some(scope) = self.scope(key) else {
+            return false;
+        };
+        let layout = Layout::checked(*self);
+        let root = Region {
+            start: scope.start as usize,
+            end: scope.end as usize,
+            first: scope.first - layout.scopes.start,
+            last: scope.last - layout.scopes.start + 1,
+            rolled: false,
+        };
+        for event in root.start..root.end {
+            let row = self.records[layout.sources.start + event];
+            if (row.arg0() >> 24) as u8 != view {
+                continue;
+            }
+            let mut region = root;
+            loop {
+                match layout.head(*self, region) {
+                    Some(Head::Message) => return true,
+                    Some(Head::Roll(body)) => region = body,
+                    Some(Head::Sequence([left, _])) => {
+                        if event >= left.end {
+                            break;
+                        }
+                        region = left;
+                    }
+                    Some(Head::Parallel([left, right]) | Head::Choice(_, [left, right])) => {
+                        region = if event < left.end { left } else { right };
+                    }
+                    None => break,
+                }
+            }
+        }
+        false
+    }
+
     /// Words retained by a checked unfolding; independent of its visit counts.
     pub fn unfolding_workspace_len(steps: &[Unfold]) -> usize {
         5 * steps.len()
@@ -390,6 +492,9 @@ impl<'p> Protocol<'p> {
             };
             match (steps[index], head) {
                 (Unfold::Source, _) => {}
+                (Unfold::Dormant, Head::Roll(body))
+                    if !expected.rolled
+                        && self.records[layout.scopes.start + body.first - 1].arg1() == 8 => {}
                 (Unfold::Sequence(children), Head::Sequence(sources))
                 | (Unfold::Parallel(children), Head::Parallel(sources))
                 | (Unfold::Choice(children), Head::Choice(_, sources)) => {
@@ -472,7 +577,7 @@ impl<'p> Protocol<'p> {
             }
             let count = |child| rows[5 * child + 4];
             let events = match *step {
-                Unfold::Source => {
+                Unfold::Source | Unfold::Dormant => {
                     let region = get(rows, index);
                     region.end - region.start
                 }
@@ -665,7 +770,17 @@ impl<'p> Protocol<'p> {
     }
 }
 
-impl Unfolded<'_, '_> {
+impl<'w> Unfolded<'_, 'w> {
+    /// The exact checked source derivation, including zero and retained
+    /// insertion fields. Encoding this slice adds no execution authority.
+    pub fn derivation(&self) -> &'w [Unfold] {
+        self.steps
+    }
+
+    pub(super) fn derivation_len(&self) -> usize {
+        self.steps.len()
+    }
+
     pub(super) fn count(&self, proof: usize) -> usize {
         self.rows[5 * proof + 4]
     }
@@ -743,7 +858,10 @@ impl Unfolded<'_, '_> {
             let original = records.get(layout.scopes.start + region.first);
             match self.steps[proof] {
                 Unfold::More([earlier, _]) if local >= self.count(earlier) => {
-                    if !region.rolled && original.is_some_and(|row| contains(row.causal_key())) {
+                    if !first::is_first_more(*self, proof)
+                        && !region.rolled
+                        && original.is_some_and(|row| contains(row.causal_key()))
+                    {
                         resumed = true;
                     }
                 }
@@ -791,7 +909,7 @@ impl Unfolded<'_, '_> {
                 0,
                 LiftedChoice::new(parent, choice_split, choice_on_right, right).original(event),
             )),
-            Unfold::Source => None,
+            Unfold::Source | Unfold::Dormant => None,
             Unfold::Once(body) => Some((body, 0, event)),
             Unfold::Sequence([a, b])
             | Unfold::Parallel([a, b])
@@ -865,6 +983,96 @@ impl Unfolded<'_, '_> {
             base += offset;
             event = local;
         }
+    }
+
+    pub(super) fn has_dormant(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Unfold::Dormant))
+    }
+
+    // This is immutable layout membership. A dormant slot has an original
+    // message for indexing, but never a selected semantic occurrence.
+    pub(super) fn dormant(&self, event: usize) -> bool {
+        // A checked version-one snapshot cannot contain a nullable scope.
+        // Preserve the ordinary positive query's constant-time fast path.
+        if self.protocol.records[0].ts() & 0xffff != 2 {
+            return false;
+        }
+        let mut dormant = false;
+        self.contexts(event, |proof, _, _| {
+            dormant = matches!(self.steps[proof], Unfold::Dormant);
+            !dormant
+        });
+        dormant
+    }
+
+    /// All slots are inside ONE original dormant proof occurrence. A pair of
+    /// separately empty children is not the same source/context and cannot
+    /// erase their enclosing route selection. Inserted slots must not be
+    /// skipped merely because the endpoints of a span share an old context.
+    pub(super) fn dormant_span(&self, span: [usize; 2]) -> bool {
+        if span[0] >= span[1] || span[1] > self.event_count() {
+            return false;
+        }
+        let mut dormant = None;
+        self.contexts(span[0], |proof, base, _| {
+            if matches!(self.step(proof), Unfold::Dormant) {
+                dormant = Some((proof, base));
+                false
+            } else {
+                true
+            }
+        });
+        dormant.is_some_and(|(proof, base)| {
+            (span[0]..span[1]).all(|event| self.local_position(event, proof, base).is_some())
+        })
+    }
+
+    // A nullable witness cannot pad an extra visit with no selected message.
+    // Proof-leaf order keeps each added child's immutable slots contiguous,
+    // even when a checked insertion permutes their layout positions. Inactive
+    // extra visits are omitted rather than counted as hypothetical work.
+    pub(super) fn empty_addition<'a>(
+        &self,
+        actors: &[usize],
+        order: &'a [usize],
+    ) -> Option<(usize, &'a [usize])> {
+        if !self.has_dormant() {
+            return None;
+        }
+        for event in 0..self.event_count() {
+            let mut empty = None;
+            self.contexts(event, |proof, base, local| {
+                let (offset, next) = match self.steps[proof] {
+                    Unfold::More([earlier, next]) | Unfold::After { earlier, next, .. } => {
+                        (self.count(earlier), next)
+                    }
+                    Unfold::Alongside { next, .. }
+                    | Unfold::Before { next, .. }
+                    | Unfold::Between {
+                        resume: Some((_, next)),
+                        ..
+                    } => (0, next),
+                    _ => return true,
+                };
+                let first = base + offset;
+                if self.leaf_position(proof, base, local) == first {
+                    let domain = &order[first..first + self.count(next)];
+                    if domain
+                        .iter()
+                        .all(|&position| actors[position] == usize::MAX)
+                    {
+                        empty = Some(domain);
+                    }
+                }
+                empty.is_none()
+            });
+            if let Some(domain) = empty {
+                return Some((event, domain));
+            }
+        }
+        None
     }
 
     // Walk the two paths together once. Re-querying target membership from
@@ -1000,7 +1208,7 @@ impl Unfolded<'_, '_> {
         let (mut proof, mut base, mut enclosing) = (self.steps.len() - 1, 0, usize::MAX);
         loop {
             match self.steps[proof] {
-                Unfold::Source => {
+                Unfold::Source | Unfold::Dormant => {
                     for (rank, &event) in
                         order.iter().enumerate().skip(base).take(self.count(proof))
                     {
@@ -1034,6 +1242,7 @@ impl Unfolded<'_, '_> {
                         }
                         | Unfold::Before { earlier, next, .. } => [next, earlier],
                         Unfold::Source
+                        | Unfold::Dormant
                         | Unfold::Once(_)
                         | Unfold::Between { resume: None, .. }
                         | Unfold::LiftChoice { .. } => {
@@ -1099,7 +1308,7 @@ impl Unfolded<'_, '_> {
                     depth -= 1;
                     valid &= rows[stack[depth]][..2] == [proof, base];
                 }
-                if matches!(self.steps[proof], Unfold::Source) {
+                if matches!(self.steps[proof], Unfold::Source | Unfold::Dormant) {
                     valid &= ranks[event] == base + local;
                 }
                 valid
@@ -1230,6 +1439,7 @@ impl Unfolded<'_, '_> {
                 };
             }
             match self.steps[at] {
+                Unfold::Dormant => return false,
                 Unfold::Sequence([a, b])
                 | Unfold::Parallel([a, b])
                 | Unfold::Choice([a, b])
@@ -1358,12 +1568,14 @@ impl Unfolded<'_, '_> {
                 .is_some_and(|(proof, _)| matches!(self.steps[proof], Unfold::Independent(_)))
     }
 
-    /// Number of distinct positions in this finite expansion.
+    /// Number of distinct positive-layout positions in this finite expansion.
+    /// Dormant and unselected-choice slots are not semantic occurrences.
     pub fn event_count(&self) -> usize {
         self.rows[5 * (self.steps.len() - 1) + 4]
     }
 
-    /// Original 16-bit source event for one expanded occurrence.
+    /// Original 16-bit source event for one positive-layout slot.
+    /// `SourcePath::actors` determines whether the slot is selected.
     pub fn origin(&self, mut event: usize) -> Option<u16> {
         if event >= self.event_count() {
             return None;
@@ -1386,7 +1598,7 @@ impl Unfolded<'_, '_> {
         loop {
             let count = |node| self.rows[5 * node + 4];
             match self.steps[at] {
-                Unfold::Source => {
+                Unfold::Source | Unfold::Dormant => {
                     return Layout::checked(self.protocol).source_before(
                         self.protocol,
                         get(self.rows, at),
@@ -1876,7 +2088,7 @@ fn subtree_at(
             )
         {
             return Some(match steps[at] {
-                Unfold::Source => {
+                Unfold::Source | Unfold::Dormant => {
                     return Layout::checked(protocol).source_at(
                         protocol,
                         get(rows, at),
@@ -1913,7 +2125,7 @@ fn subtree_at(
             });
         }
         match steps[at] {
-            Unfold::Source => {
+            Unfold::Source | Unfold::Dormant => {
                 return Layout::checked(protocol).source_at(
                     protocol,
                     get(rows, at),

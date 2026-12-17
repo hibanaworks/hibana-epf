@@ -1,5 +1,7 @@
 //! Connect complete runtime captures to one checked finite source execution.
-use super::{Layout, RecordId, RouteHistoryError, SourcePath, SourcePoint, WordError};
+use super::{
+    Layout, RecordId, RootedMemo, RouteHistoryError, SourcePath, SourcePoint, Unfold, WordError,
+};
 use crate::Capture;
 use hibana::runtime::tap::{self, TapEvent};
 
@@ -42,6 +44,8 @@ pub enum ExecutionError {
     Length { expected: usize, actual: usize },
     /// Caller-owned evidence and source-word storage is too short.
     Workspace { required: usize, actual: usize },
+    /// Caller-owned typed steps for a noncommitting prospective query are short.
+    ProspectiveUnfolding { required: usize, actual: usize },
     /// Required storage cannot be represented on this target.
     Overflow,
     /// A record has no matching selected source occurrence or reuses another
@@ -79,7 +83,7 @@ impl SourcePath<'_, '_, '_> {
         custody
             .checked_add(points)
             .and_then(|n| n.checked_add(source.event_count()))
-            .and_then(|n| n.checked_add(self.query_workspace_len()?))
+            .and_then(|n| n.checked_add(self.control_query_workspace_len(captures)?))
             .ok_or(ExecutionError::Overflow)
     }
 
@@ -93,6 +97,10 @@ impl SourcePath<'_, '_, '_> {
     /// prerequisites. A withdrawn attempt does not permanently select an arm.
     /// Completed wire halves require one supported acceptance after a poll and
     /// no later than either completion. Open calls remain admission queries.
+    /// Temporary resolver refusals may use a separately validated prospective
+    /// roll copy. That query preserves the old selected path and exact prefix;
+    /// it never adds an executed visit or source point. Size its transient
+    /// typed scratch with `prospective_unfolding_capacity`.
     ///
     /// Success establishes a source interpretation compatible with the proposed
     /// order and acceptance intervals under the transport contract. It does not
@@ -103,6 +111,7 @@ impl SourcePath<'_, '_, '_> {
         &self,
         captures: &[Capture<'_>],
         witness: &ExecutionWitness<'_>,
+        prospective_unfolding: &mut [Unfold],
         workspace: &mut [usize],
     ) -> Result<(), ExecutionError> {
         let required = self.execution_workspace_len(captures, witness)?;
@@ -111,6 +120,15 @@ impl SourcePath<'_, '_, '_> {
                 required,
                 actual: workspace.len(),
             });
+        }
+        if super::prospective::has_unavailable(captures) {
+            let required = self.prospective_unfolding_capacity()?;
+            if prospective_unfolding.len() < required {
+                return Err(ExecutionError::ProspectiveUnfolding {
+                    required,
+                    actual: prospective_unfolding.len(),
+                });
+            }
         }
         let order = witness.order;
         if witness.occurrences.len() != order.len() {
@@ -121,6 +139,7 @@ impl SourcePath<'_, '_, '_> {
         }
         let source = self.unfolding();
         let protocol = source.protocol();
+        let mut memo = RootedMemo::new(protocol);
         let custody_words = protocol.custody_workspace_len(captures);
         let (scratch, rest) = workspace[..required].split_at_mut(custody_words);
         let (word, rest) = rest.split_at_mut(2 * (order.len() + witness.acceptances.len()));
@@ -211,7 +230,8 @@ impl SourcePath<'_, '_, '_> {
                     } else {
                         record.arg1() as u16
                     };
-                    if (arm != 255 || record.id() != tap::RESOLVER_AUDIT) && arm != u16::from(right)
+                    if (!matches!(arm, 254 | 255) || record.id() != tap::RESOLVER_AUDIT)
+                        && arm != u16::from(right)
                     {
                         return Err(ExecutionError::Record { position });
                     }
@@ -224,8 +244,14 @@ impl SourcePath<'_, '_, '_> {
         // A committed selection already fixes this actor's knowledge, even if
         // its Endpoint commit observation appears later in the complete order.
         // Expanded spans distinguish a fresh roll visit from that earlier one.
-        for position in 0..order.len() {
-            if !self.resolver_agrees(captures, witness, position) {
+        for (position, &id) in order.iter().enumerate() {
+            let record = observed(id);
+            // A temporary refusal may name a separately checked prospective
+            // visit. Its live-knowledge/readiness check needs the exact prefix
+            // below; ordinary decisions retain this earlier agreement gate.
+            if !(record.id() == tap::RESOLVER_AUDIT && record.causal_key() as u8 == 254)
+                && !self.resolver_agrees(captures, witness, position)
+            {
                 return Err(ExecutionError::Record { position });
             }
         }
@@ -278,9 +304,12 @@ impl SourcePath<'_, '_, '_> {
                 let at = links.rank(acceptance.first_poll);
                 let event = witness.occurrences[at].unwrap();
                 let point = SourcePoint::Accepted(event);
-                self.check_next(points(&word[..used]), (point, used / 2), |prior| {
-                    prefix[prior.event()] & prior.bit() != 0
-                })
+                self.check_next(
+                    points(&word[..used]),
+                    (point, used / 2),
+                    |prior| prefix[prior.event()] & prior.bit() != 0,
+                    &mut memo,
+                )
                 .map_err(|error| ExecutionError::Source {
                     record: acceptance.first_poll,
                     error,
@@ -306,6 +335,7 @@ impl SourcePath<'_, '_, '_> {
                         (points(&word[..used]), prefix),
                         (point, (record.causal_key() >> 8) as u8),
                         query,
+                        &mut memo,
                     ) {
                         if let Some(prior) = self.missing(points(&word[..used]), point, |prior| {
                             prefix[prior.event()] & prior.bit() != 0
@@ -315,9 +345,12 @@ impl SourcePath<'_, '_, '_> {
                         return Err(ExecutionError::Record { position });
                     }
                 } else {
-                    self.check_next(points(&word[..used]), (point, used / 2), |prior| {
-                        prefix[prior.event()] & prior.bit() != 0
-                    })
+                    self.check_next(
+                        points(&word[..used]),
+                        (point, used / 2),
+                        |prior| prefix[prior.event()] & prior.bit() != 0,
+                        &mut memo,
+                    )
                     .map_err(|error| ExecutionError::Source { record: id, error })?;
                     put(&mut word[used..used + 2], point);
                     prefix[point.event()] |= point.bit();
@@ -325,15 +358,34 @@ impl SourcePath<'_, '_, '_> {
                 }
             } else if matches!(record.id(), tap::RESOLVER_AUDIT | tap::ROUTE_ARM_SELECTION) {
                 let actor = (record.causal_key() >> 8) as u8;
-                let candidate = [
-                    SourcePoint::Local(event),
-                    SourcePoint::Accepted(event),
-                    SourcePoint::Received(event),
-                ]
-                .into_iter()
-                .any(|point| {
-                    self.query_ready((points(&word[..used]), prefix), (point, actor), query)
-                });
+                let candidate =
+                    if record.id() == tap::RESOLVER_AUDIT && record.causal_key() as u8 == 254 {
+                        self.unavailable_ready(
+                            (points(&word[..used]), prefix),
+                            event,
+                            actor,
+                            (record.arg1() >> 16) as u16,
+                            self.resolver_agrees(captures, witness, position),
+                            prospective_unfolding,
+                            query,
+                            &mut memo,
+                        )
+                    } else {
+                        [
+                            SourcePoint::Local(event),
+                            SourcePoint::Accepted(event),
+                            SourcePoint::Received(event),
+                        ]
+                        .into_iter()
+                        .any(|point| {
+                            self.query_ready(
+                                (points(&word[..used]), prefix),
+                                (point, actor),
+                                query,
+                                &mut memo,
+                            )
+                        })
+                    };
                 if !candidate {
                     return Err(ExecutionError::Record { position });
                 }
@@ -358,6 +410,11 @@ impl SourcePath<'_, '_, '_> {
         {
             return true;
         }
+        // A qualified temporary refusal selects no arm. Unlike terminal
+        // rejection, it is only observable before this actor has live branch
+        // knowledge in this expanded visit. A completed older visit remains
+        // distinct even when its original source scope is the same.
+        let unavailable = audit.causal_key() as u8 == 254;
         let scope = (audit.arg1() >> 16) as u16;
         let (visit, right) = self
             .route_at(witness.occurrences[position].unwrap(), scope)
@@ -374,7 +431,7 @@ impl SourcePath<'_, '_, '_> {
                             && prior.arg1() >> 16 == u32::from(scope))
                     && witness.occurrences[at]
                         .and_then(|event| self.route_at(event, scope))
-                        .is_some_and(|(span, arm)| span == visit && arm != right)
+                        .is_some_and(|(span, arm)| span == visit && (unavailable || arm != right))
             })
     }
 
@@ -397,7 +454,9 @@ impl SourcePath<'_, '_, '_> {
         let layout = Layout::checked(protocol);
         for choice in &protocol.records[layout.choices.clone()] {
             let scope = choice.causal_key();
-            if choice.arg1() == 0 || choice.arg0() != u32::from(poll.causal_key() as u8) {
+            if choice.arg1() == 0
+                || !protocol.source_route_controller_view(scope, poll.causal_key() as u8)
+            {
                 continue;
             }
             let Some((visit, right)) = self.route_at(event, scope) else {

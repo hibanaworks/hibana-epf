@@ -1,15 +1,17 @@
 //! Select a finite source path and reconstruct its physical actor bindings.
 use super::{Layout, Unfold, Unfolded, unfolding::NodeKind};
 
-/// One selected occurrence of a route in a finite source unfolding.
+/// One route visit and an arm in a finite source unfolding.
 ///
 /// The half-open event range identifies a real expanded choice subtree.
 /// Different visits of one original route have different ranges.
+/// As input to `Unfolded::select`, this selects the arm. As the result of
+/// `SourcePath::route_visit`, it describes structural membership only.
 #[derive(Clone, Copy, Debug)]
 pub struct RouteChoice {
     /// Expanded subtree containing both arms of this route visit.
     pub span: [usize; 2],
-    /// Select the right arm; false selects the left arm.
+    /// The right arm; false identifies the left arm.
     pub right: bool,
 }
 
@@ -40,6 +42,8 @@ pub enum PathError {
     Anchor { event: usize },
     /// A resource used by a resumed operation changed holder since its entry.
     EntryOwner { event: usize, role: u8 },
+    /// An additional nullable visit contains no selected source operation.
+    EmptyVisit { event: usize },
 }
 
 /// A selected source path with reconstructed, compiler-matched physical actors.
@@ -52,15 +56,56 @@ pub enum PathError {
 pub struct SourcePath<'p, 'u, 'w> {
     source: Unfolded<'p, 'u>,
     actors: &'w [usize],
+    // One retained selection per original binary boundary. Empty selected
+    // arms still retain their parent choice; Dormant-internal routes do not.
+    route_arms: &'w [usize],
     pub(super) index: &'w [usize],
+    pub(super) order: Option<super::unfolding::weave::CheckedOrder<'w>>,
 }
 
 // The binary index keeps layout-only cuts separate from source sequences
 // and the ordinary range of encoded route tags.
 pub(super) const LAYOUT_CUT: usize = usize::MAX;
 
+// The completed DFS's raw retained-arm catalogue. This is also usable after
+// an EmptyVisit rejection, before a checked SourcePath exists. The caller
+// must not substitute an interrupted DFS's partially written actor storage.
+fn retained_selections<'a>(
+    count: usize,
+    route_arms: &'a [usize],
+    index: &'a [usize],
+) -> impl Iterator<Item = RouteChoice> + 'a {
+    route_arms[..count.saturating_sub(1)]
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(move |(node, arm)| {
+            if arm > 1 {
+                return None;
+            }
+            let mut ancestor = node;
+            let mut start = 0;
+            loop {
+                let parent = index[3 * ancestor];
+                if parent == usize::MAX {
+                    break;
+                }
+                if ancestor > parent {
+                    start = parent + 1;
+                    break;
+                }
+                ancestor = parent;
+            }
+            Some(RouteChoice {
+                span: [start, index[3 * node + 1]],
+                right: arm == 1,
+            })
+        })
+}
+
 impl<'p, 'u> Unfolded<'p, 'u> {
-    /// Caller-owned actor rows, immutable binary index and selection scratch.
+    /// Caller-owned actor rows, retained route choices, immutable binary index
+    /// and selection scratch.
     pub fn path_workspace_len(&self) -> Result<usize, PathError> {
         let layout = Layout::checked(self.protocol());
         layout
@@ -89,7 +134,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                 actual: workspace.len(),
             });
         }
-        let (actors, scratch) = workspace[..required].split_at_mut(self.event_count());
+        let (actors, scratch) = workspace[..required].split_at_mut(2 * self.event_count());
         let (parts, scratch) =
             scratch.split_at_mut(Layout::path_index_words(self.event_count()).unwrap());
         self.index_source(parts, actors, scratch)?;
@@ -131,6 +176,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
             actors,
             parts,
             scratch,
+            None,
         )?;
         if used != choices.len() {
             return Err(PathError::Choice {
@@ -147,12 +193,16 @@ impl<'p, 'u> Unfolded<'p, 'u> {
         actors: &'w mut [usize],
         parts: &'w [usize],
         workspace: &mut [usize],
+        mut rejected_prefix: Option<&mut Option<usize>>,
     ) -> Result<SourcePath<'p, 'u, 'w>, PathError> {
+        if let Some(prefix) = rejected_prefix.as_deref_mut() {
+            *prefix = None;
+        }
         let required = self.path_workspace_len()?;
         let count = self.event_count();
         let layout = Layout::checked(self.protocol());
         let temporary = layout.path_scratch_words(count).unwrap();
-        if actors.len() < count
+        if actors.len() < 2 * count
             || parts.len() < Layout::path_index_words(count).unwrap()
             || workspace.len() < temporary
         {
@@ -163,7 +213,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
         }
         let protocol = self.protocol();
         let records = protocol.records;
-        let actors = &mut actors[..count];
+        let (actors, route_arms) = actors[..2 * count].split_at_mut(count);
         let parts = &parts[..Layout::path_index_words(count).unwrap()];
         let locators = &parts[Layout::binary_words(count).unwrap()..][..2 * count];
         let (origins, order) = locators.split_at(count);
@@ -171,15 +221,24 @@ impl<'p, 'u> Unfolded<'p, 'u> {
         let (owners, rest) = rest.split_at_mut(layout.initial.len());
         let (selected, last) = rest.split_at_mut(layout.choices.len());
         actors.fill(usize::MAX);
+        route_arms.fill(usize::MAX);
         selected.fill(0);
         for (owner, initial) in owners.iter_mut().zip(&records[layout.initial.clone()]) {
             *owner = initial.arg1() as usize;
         }
         stack[..2].copy_from_slice(&[0, count]);
         let mut depth = 2;
+        let has_dormant = self.has_dormant();
         while depth != 0 {
             depth -= 2;
             let span = [stack[depth], stack[depth + 1]];
+            // Skip only inside one original Dormant proof/context. Two
+            // separately dormant choice arms must not erase their enclosing
+            // route. No choice, actor equation or callback is read inside
+            // the actual dormant body itself.
+            if has_dormant && self.dormant_span(span) {
+                continue;
+            }
             let (kind, split) = self
                 .indexed_parts(span, parts)
                 .ok_or(PathError::Structure {
@@ -240,6 +299,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                     if fixed.is_some_and(|arm| arm != right) {
                         return Err(PathError::Choice { index: span[0] });
                     }
+                    route_arms[split - 1] = usize::from(right);
                     let ordinal = records[layout.choices.clone()]
                         .iter()
                         .position(|row| row.causal_key() == scope)
@@ -257,6 +317,28 @@ impl<'p, 'u> Unfolded<'p, 'u> {
                     depth += 4;
                 }
             }
+        }
+        if let Some((event, domain)) = self.empty_addition(actors, order) {
+            if let Some(rejected_prefix) = rejected_prefix {
+                // Every actor/route row is complete here. Preserve absence of the
+                // ENTIRE mapped added-child domain, including noncontiguous graft
+                // positions. The representative error event alone is insufficient.
+                let bound = retained_selections(count, route_arms, parts)
+                    .filter(|choice| {
+                        domain
+                            .iter()
+                            .any(|&event| choice.span[0] <= event && event < choice.span[1])
+                    })
+                    .map(|choice| choice.span[0])
+                    .max()
+                    .unwrap_or(0);
+                *rejected_prefix = Some(
+                    retained_selections(count, route_arms, parts)
+                        .filter(|choice| choice.span[0] <= bound)
+                        .count(),
+                );
+            }
+            return Err(PathError::EmptyVisit { event });
         }
         if self.has_independent_visits()
             && let Some((first, second)) = self.independent_conflict(actors, order, last)
@@ -297,7 +379,9 @@ impl<'p, 'u> Unfolded<'p, 'u> {
         let path = SourcePath {
             source: *self,
             actors,
+            route_arms,
             index: parts,
+            order: None,
         };
         path.check_entries()?;
         Ok(path)
@@ -393,7 +477,7 @@ impl<'p, 'u> Unfolded<'p, 'u> {
         for (event, origin) in origins.iter_mut().enumerate() {
             *origin = usize::from(self.origin(event).unwrap());
             self.contexts(event, |proof, base, position| {
-                if matches!(self.step(proof), Unfold::Source) {
+                if matches!(self.step(proof), Unfold::Source | Unfold::Dormant) {
                     order[base + position] = event;
                     false
                 } else {
@@ -516,7 +600,10 @@ impl<'p, 'u> Unfolded<'p, 'u> {
 #[cfg(test)]
 mod tests;
 
-impl SourcePath<'_, '_, '_> {
+#[cfg(test)]
+mod selection_tests;
+
+impl<'p, 'u> SourcePath<'p, 'u, '_> {
     /// Every occurrence of this original message, in expanded event order.
     /// Inactive arms remain in the domain; this is a lookup, not readiness.
     pub(super) fn origin_events(&self, origin: u16) -> &[usize] {
@@ -542,11 +629,22 @@ impl SourcePath<'_, '_, '_> {
     }
 
     pub(super) fn selection(&self, span: [usize; 2]) -> Option<bool> {
-        let (_, split) = self.source.indexed_parts(span, self.index)?;
-        self.actors[span[0]..span[1]]
-            .iter()
-            .position(|&actor| actor != usize::MAX)
-            .map(|index| span[0] + index >= split)
+        let (NodeKind::Choice(..), split) = self.source.indexed_parts(span, self.index)? else {
+            return None;
+        };
+        match self.route_arms[split - 1] {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Exact finite source-route selections, including a selected empty arm.
+    /// These are witness choices, not a claim that an unobserved route was
+    /// committed by an Endpoint. Every index refers to this original checked
+    /// unfolding; repeated routes keep their distinct original visit contexts.
+    pub fn selections(&self) -> impl Iterator<Item = RouteChoice> + '_ {
+        retained_selections(self.source.event_count(), self.route_arms, self.index)
     }
 
     fn check_entries(&self) -> Result<(), PathError> {
@@ -604,7 +702,7 @@ impl SourcePath<'_, '_, '_> {
         Ok(())
     }
 
-    fn owner_before(&self, boundary: usize, role: u8) -> usize {
+    pub(super) fn owner_before(&self, boundary: usize, role: u8) -> usize {
         let protocol = self.source.protocol();
         let layout = Layout::checked(protocol);
         let mut owner = protocol.records[layout.initial.clone()]
@@ -632,8 +730,24 @@ impl SourcePath<'_, '_, '_> {
     }
 
     /// The same source witness, without changing or copying its expansion.
-    pub fn unfolding(&self) -> Unfolded<'_, '_> {
+    pub fn unfolding(&self) -> Unfolded<'p, 'u> {
         self.source
+    }
+
+    /// The expanded visit and arm of an original route containing `event`.
+    ///
+    /// `scope` identifies the route in the compiled source. The returned span
+    /// distinguishes separate unfolded visits of that same route. Events in
+    /// either arm may identify the same visit, including interior events rather
+    /// than only the arm's first message.
+    ///
+    /// This is a structural observation of the existing checked source index.
+    /// It does not establish selection, readiness or a committed operation.
+    /// An event retained from outside this original route, an unknown scope,
+    /// or an out-of-range event returns `None`.
+    pub fn route_visit(&self, event: usize, scope: u16) -> Option<RouteChoice> {
+        let (span, right) = self.route_at(event, scope)?;
+        Some(RouteChoice { span, right })
     }
 
     pub(super) fn origin(&self, event: usize) -> Option<u16> {

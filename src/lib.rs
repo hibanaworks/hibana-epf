@@ -6,6 +6,10 @@ mod protocol;
 mod verifier;
 mod vm;
 
+/// Allocating host evidence codec and source/capture rechecking.
+#[cfg(feature = "std")]
+pub mod host;
+
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
@@ -26,7 +30,9 @@ pub use protocol::{
     Acceptance, Audit, AuditError, AuditStorage, CustodyError, Delivery, DeliveryError,
     ExecutionError, ExecutionStorage, ExecutionWitness, HistoryError, InterpretationError,
     PathError, Protocol, ProtocolError, RecordId, RouteChoice, RouteHistoryError, SendCall,
-    SourcePath, SourcePoint, Unfold, Unfolded, UnfoldingError, WordError,
+    SourcePath, SourcePoint, Unfold, Unfolded, UnfoldingError, WeaveAuditError, WeaveCapacity,
+    WeaveCut, WeaveCutEvidence, WeaveError, WeaveNode, WeaveSearchStorage, WeaveStorage, WeaveView,
+    WeaveWitness, WordError,
 };
 pub use verifier::{Header, VerifyError, compute_hash};
 pub use vm::Trap;

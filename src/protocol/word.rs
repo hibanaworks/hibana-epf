@@ -1,11 +1,60 @@
 //! Check occurrence words using source actor order and retained-body dependencies.
-use super::{Layout, SourcePath};
+use super::{Layout, RootedMemo, SourcePath, Unfold};
 
 // Query-local structural order, separate from choice and observation bits.
 pub(super) const SOURCE_ORDER: usize = 64;
 
 #[cfg(test)]
 mod tests;
+
+/// Original-order queries bound to one immutable checked path. The regular
+/// constructor scan runs once when this view is made, outside pair scans.
+#[derive(Clone, Copy)]
+pub(super) struct OriginalSourceOrder<'p, 'u, 'w> {
+    path: SourcePath<'p, 'u, 'w>,
+    indexed: bool,
+}
+
+impl OriginalSourceOrder<'_, '_, '_> {
+    pub(super) fn before(&self, first: usize, second: usize) -> bool {
+        if self.indexed {
+            self.path.indexed_source_before(first, second)
+        } else {
+            self.path.unfolding().before(first, second)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_index(&self) -> bool {
+        self.indexed
+    }
+}
+
+impl<'p, 'u, 'w> SourcePath<'p, 'u, 'w> {
+    pub(super) fn original_order(self) -> OriginalSourceOrder<'p, 'u, 'w> {
+        // EPFOriginalOrderIndex derives the full regular constructor/index
+        // equality. Every special or future constructor retains the original
+        // raw query. Inactive and Dormant literals are never filtered out.
+        let indexed = self.unfolding().derivation().iter().all(|step| {
+            matches!(
+                step,
+                Unfold::Source
+                    | Unfold::Dormant
+                    | Unfold::Once(_)
+                    | Unfold::Sequence(_)
+                    | Unfold::More(_)
+                    | Unfold::After { .. }
+                    | Unfold::Parallel(_)
+                    | Unfold::Independent(_)
+                    | Unfold::Choice(_)
+            )
+        });
+        OriginalSourceOrder {
+            path: self,
+            indexed,
+        }
+    }
+}
 
 /// One point of a proposed source execution, indexed in its checked unfolding.
 ///
@@ -33,6 +82,8 @@ pub enum WordError {
     Duplicate { index: usize, earlier: usize },
     /// A required source or resumption predecessor has not committed.
     Predecessor { index: usize, prior: SourcePoint },
+    /// The nullable owner cut lacks its original-input or actual-return evidence.
+    NullableCut { index: usize, role: u8 },
 }
 
 impl SourcePoint {
@@ -82,11 +133,16 @@ impl SourcePath<'_, '_, '_> {
     /// acceptance and application effects cannot be inferred from a supplied
     /// word. Capture correspondence must establish those boundaries as well.
     pub fn check_word(&self, word: &[SourcePoint]) -> Result<(), WordError> {
+        let source = self.unfolding();
+        let mut memo = RootedMemo::new(source.protocol());
         for (index, &point) in word.iter().enumerate() {
             let prefix = &word[..index];
-            self.check_next(prefix.iter().copied(), (point, index), |prior| {
-                prefix.contains(&prior)
-            })?;
+            self.check_next(
+                prefix.iter().copied(),
+                (point, index),
+                |prior| prefix.contains(&prior),
+                &mut memo,
+            )?;
         }
         Ok(())
     }
@@ -96,6 +152,7 @@ impl SourcePath<'_, '_, '_> {
         history: impl Clone + Iterator<Item = SourcePoint>,
         (point, index): (SourcePoint, usize),
         contains: impl Fn(SourcePoint) -> bool,
+        memo: &mut RootedMemo<'_>,
     ) -> Result<(), WordError> {
         if self.point_actor(point).is_none() {
             return Err(WordError::Point { index });
@@ -107,10 +164,27 @@ impl SourcePath<'_, '_, '_> {
                 .expect("membership describes the same source prefix");
             return Err(WordError::Duplicate { index, earlier });
         }
-        if let Some(prior) = self.missing(history, point, contains) {
+        if let Some(prior) = self.missing(history.clone(), point, &contains) {
             return Err(WordError::Predecessor { index, prior });
         }
+        if let Some(role) = self.cut_failure(history, point, &contains, memo) {
+            return Err(WordError::NullableCut { index, role });
+        }
         Ok(())
+    }
+
+    pub(super) fn cut_failure(
+        &self,
+        history: impl Clone + Iterator<Item = SourcePoint>,
+        point: SourcePoint,
+        contains: &impl Fn(SourcePoint) -> bool,
+        memo: &mut RootedMemo<'_>,
+    ) -> Option<u8> {
+        self.terminal_cut_failure(point, history.clone(), contains, memo)
+            .or_else(|| {
+                self.order
+                    .and_then(|order| order.cut_failure(*self, point, history, contains))
+            })
     }
 
     // A readiness query does not append a source point. In particular, another
@@ -148,10 +222,12 @@ impl SourcePath<'_, '_, '_> {
         let target_actor = self.point_actor(point);
         // Both source order and resumption prerequisites point forward in
         // this expansion. Keep the target itself for the send/receive pair.
-        let end = self
-            .unfolding()
-            .event_count()
-            .min(point.event().saturating_add(1));
+        let count = self.unfolding().event_count();
+        let end = if self.order.is_some() {
+            count
+        } else {
+            count.min(point.event().saturating_add(1))
+        };
         for event in 0..end {
             // Most source rows belong to other physical participants. Their
             // indexed actors suffice to skip all direction/header decoding.
@@ -166,10 +242,15 @@ impl SourcePath<'_, '_, '_> {
                 SourcePoint::Sent(event),
                 SourcePoint::Received(event),
             ] {
+                // Fixed-prefix membership can skip the immutable actor
+                // decode; EPFAcceptedPrefixFilter preserves the full search.
+                if contains(prior) {
+                    continue;
+                }
                 let Some(actor) = self.point_actor(prior) else {
                     continue;
                 };
-                if Some(actor) != target_actor || contains(prior) {
+                if Some(actor) != target_actor {
                     continue;
                 }
                 if required(prior, actor) {
@@ -316,6 +397,17 @@ impl SourcePath<'_, '_, '_> {
             let mut first = 0;
             while first < source.count(earlier) {
                 let Some(span) = source.copy_range(earlier, first) else {
+                    if first == 0
+                        && let Some(end) =
+                            super::unfolding::first::dormant_prefix_len(source, earlier)
+                        && end > 0
+                        && end <= source.count(earlier)
+                    {
+                        // Padding is not a completed visit. Skip only its
+                        // layout, then inspect every later actual copy.
+                        first = end;
+                        continue;
+                    }
                     break;
                 };
                 if self.completed_visit((prior, actor), &contains, |event| {
@@ -387,6 +479,17 @@ impl SourcePath<'_, '_, '_> {
     // backwards once instead of climbing the same parent chain per pair.
     // All paths of this unfolding share this immutable structural relation.
     pub(super) fn mark_source_before(&self, target: usize, rows: &mut [usize]) {
+        if let Some(order) = self.order {
+            for (event, row) in rows.iter_mut().enumerate() {
+                *row = (*row & !SOURCE_ORDER)
+                    | if order.before(event, target) {
+                        SOURCE_ORDER
+                    } else {
+                        0
+                    };
+            }
+            return;
+        }
         let mut boundary = 1;
         for first in (0..rows.len()).rev() {
             if first < target && target < self.index[3 * first + 1] {
@@ -412,7 +515,18 @@ impl SourcePath<'_, '_, '_> {
         let mut start = target + 1;
         let mut boundary = (start < count).then_some(target);
         let mut layout_suffix = 0..0;
+        let mut mapped = 0;
         core::iter::from_fn(move || {
+            if let Some(order) = self.order {
+                while mapped < count {
+                    let event = mapped;
+                    mapped += 1;
+                    if order.before(target, event) {
+                        return Some(event..event + 1);
+                    }
+                }
+                return None;
+            }
             loop {
                 if let Some(next) =
                     layout_suffix.find(|&next| self.unfolding().before(target, next))
@@ -449,6 +563,16 @@ impl SourcePath<'_, '_, '_> {
     // ancestor whose end contains `second` is their lowest common ancestor;
     // only a sequence boundary contributes source order across its children.
     pub(super) fn source_before(&self, first: usize, second: usize) -> bool {
+        if let Some(order) = self.order {
+            return order.before(first, second);
+        }
+        self.indexed_source_before(first, second)
+    }
+
+    // This traversal reads the immutable original index, independently of
+    // optional woven order. Its bounds and LayoutCut raw fallback are shared
+    // with the existing source_before operation above.
+    fn indexed_source_before(&self, first: usize, second: usize) -> bool {
         if first >= second || second >= self.unfolding().event_count() {
             return false;
         }
@@ -476,6 +600,39 @@ impl SourcePath<'_, '_, '_> {
         second: usize,
         committed: impl Fn([usize; 2]) -> bool,
     ) -> bool {
+        if let Some(order) = self.order {
+            if !order.before(first, second) {
+                return false;
+            }
+            // The weave changes order, not original route membership. A
+            // predecessor can disappear only through an original enclosing
+            // arm that the target does not itself require and no preserved
+            // accepted/committed point has forced.
+            let source = self.unfolding();
+            let protocol = source.protocol();
+            let layout = Layout::checked(protocol);
+            for choice in &protocol.records[layout.choices.clone()] {
+                let key = choice.causal_key();
+                let Some((span, right)) = self.route_at(first, key) else {
+                    continue;
+                };
+                if self.route_at(second, key) == Some((span, right)) {
+                    continue;
+                }
+                let Some((_, split)) = source.indexed_parts(span, self.index) else {
+                    return false;
+                };
+                let arm = if right {
+                    [split, span[1]]
+                } else {
+                    [span[0], split]
+                };
+                if !committed(arm) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if first >= second || second >= self.unfolding().event_count() {
             return false;
         }
@@ -532,6 +689,12 @@ impl SourcePath<'_, '_, '_> {
     pub(super) fn point_binding(&self, point: SourcePoint) -> Option<(usize, u32)> {
         let event = point.event();
         let source = self.unfolding();
+        // Unlike an unselected route arm, dormant padding cannot become an
+        // operation by changing a choice. Its original layout message is not
+        // a binding for readiness, capture acceptance or completion credit.
+        if source.dormant(event) {
+            return None;
+        }
         let protocol = source.protocol();
         let layout = Layout::checked(protocol);
         let origin = usize::from(self.origin(event)?);

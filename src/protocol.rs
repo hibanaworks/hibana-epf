@@ -9,9 +9,11 @@ mod execution;
 mod history;
 mod interpret;
 mod path;
+mod prospective;
 mod query;
 mod routes;
 mod unfolding;
+mod weave;
 mod word;
 pub use audit::{Audit, AuditError, AuditStorage};
 pub use custody::CustodyError;
@@ -22,6 +24,10 @@ pub use interpret::{ExecutionStorage, InterpretationError};
 pub use path::{PathError, RouteChoice, SourcePath};
 pub use routes::RouteHistoryError;
 pub use unfolding::{Unfold, Unfolded, UnfoldingError};
+pub use weave::{
+    WeaveAuditError, WeaveCapacity, WeaveCut, WeaveCutEvidence, WeaveError, WeaveNode,
+    WeaveSearchStorage, WeaveStorage, WeaveView, WeaveWitness,
+};
 pub use word::{SourcePoint, WordError};
 
 /// A complete, structurally checked snapshot from `tap::projected`.
@@ -34,6 +40,69 @@ pub use word::{SourcePoint, WordError};
 pub struct Protocol<'a> {
     records: &'a [TapEvent],
     scope_index: &'a [usize],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootedKey {
+    scope: u16,
+    owner: u8,
+}
+
+/// Static successes for one immutable original source, never a terminal cut.
+/// The public path and its caller-owned execution storage remain unchanged.
+struct RootedMemo<'p> {
+    protocol: Protocol<'p>,
+    successes: [Option<RootedKey>; 2],
+}
+
+impl<'p> RootedMemo<'p> {
+    fn new(protocol: Protocol<'p>) -> Self {
+        Self {
+            protocol,
+            successes: [None; 2],
+        }
+    }
+
+    /// EPFOriginalCatalogueMemo proves success-only exact-key reuse. The sole
+    /// production caller supplies the unchanged original rooted catalogue,
+    /// on this queried protocol and key; FnOnce alone does not imply purity.
+    fn check(
+        &mut self,
+        protocol: Protocol<'_>,
+        scope: u16,
+        owner: u8,
+        evaluate: impl FnOnce() -> bool,
+    ) -> bool {
+        let same_source = core::ptr::eq(self.protocol.records, protocol.records)
+            && core::ptr::eq(self.protocol.scope_index, protocol.scope_index);
+        let key = RootedKey { scope, owner };
+        if same_source && self.successes.contains(&Some(key)) {
+            return true;
+        }
+        let answer = evaluate();
+        if !same_source || !answer {
+            return answer;
+        }
+        let span = |key: RootedKey| {
+            let bounds = self
+                .protocol
+                .scope(key.scope)
+                .expect("successful original catalogue has a scope");
+            bounds.end - bounds.start
+        };
+        let replace = match self.successes {
+            [None, _] => Some(0),
+            [Some(_), None] => Some(1),
+            [Some(first), Some(second)] => {
+                let smallest = usize::from(span(first) > span(second));
+                (span(self.successes[smallest].unwrap()) < span(key)).then_some(smallest)
+            }
+        };
+        if let Some(index) = replace {
+            self.successes[index] = Some(key);
+        }
+        true
+    }
 }
 
 /// A malformed compiled snapshot or insufficient caller-supplied workspace.
@@ -183,7 +252,11 @@ impl Layout {
             sources: section(events),
             scopes: section((program.arg0() & 0xffff) as usize),
             choices: section(role.arg0() as usize),
-            bindings: section(if program.ts() == 0x1_0001 { events } else { 0 }),
+            bindings: section(if program.ts() & 0x1_0000 != 0 {
+                events
+            } else {
+                0
+            }),
             decisions: section((program.arg1() >> 16) as usize),
             initial: section((program.arg1() & 0xffff) as usize),
             locals: section(role.ts() as usize),
@@ -205,7 +278,7 @@ impl Layout {
     }
 
     fn query_words(&self, events: usize) -> Option<usize> {
-        events.checked_mul(3)?.checked_add(
+        events.checked_mul(4)?.checked_add(
             self.path_scratch_words(events)?
                 .checked_add(events)?
                 .max(events.checked_mul(4)?),
@@ -234,7 +307,7 @@ impl Layout {
 
     fn path_words(&self, events: usize) -> Option<usize> {
         self.path_scratch_words(events)?
-            .checked_add(events)?
+            .checked_add(events.checked_mul(2)?)?
             .checked_add(Self::path_index_words(events)?)
     }
 
@@ -248,7 +321,8 @@ impl Layout {
         let program = records[0];
         let role = records[1];
         check(
-            program.id() == tap::PROJECTED_PROGRAM && matches!(program.ts(), 1 | 0x1_0001),
+            program.id() == tap::PROJECTED_PROGRAM
+                && matches!(program.ts(), 1 | 2 | 0x1_0001 | 0x1_0002),
             0,
         )?;
         check(
@@ -259,7 +333,7 @@ impl Layout {
                 && role.arg1() <= u32::from(u8::MAX),
             1,
         )?;
-        let ownership = program.ts() == 0x1_0001;
+        let ownership = program.ts() & 0x1_0000 != 0;
         let decisions = (program.arg1() >> 16) as usize;
         let initial = (program.arg1() & 0xffff) as usize;
         check(ownership || (decisions == 0 && initial == 0), 0)?;
@@ -288,6 +362,10 @@ impl Layout {
         markers: &mut [usize],
         groups: &mut [usize],
     ) -> Result<usize, ProtocolError> {
+        // Source minimum is immutable metadata. It does not turn a static
+        // body slot into an executed visit or provide an entry/completion
+        // certificate. Version-one bytes retain their original interpretation.
+        let nullable_schema = records[0].ts() & 0xffff == 2;
         let mut boundary = 0;
         for (ordinal, index) in self.scopes.clone().enumerate() {
             let marker = records[index];
@@ -297,8 +375,9 @@ impl Layout {
                 marker.id() == tap::PROJECTED_SCOPE
                     && marker.ts() == ordinal as u32
                     && kind <= 2
-                    && marker.arg1() <= 6
+                    && marker.arg1() < 16
                     && tag <= 2
+                    && (marker.arg1() & 8 == 0 || (nullable_schema && kind == 1 && tag != 1))
                     && marker.arg0() >= boundary
                     && marker.arg0() as usize <= self.sources.len(),
                 index,
@@ -310,6 +389,7 @@ impl Layout {
         // the same boundary. Group by identity before checking interval nesting.
         markers.sort_unstable_by_key(|&index| (records[index].causal_key(), index));
         let (mut at, mut count, mut choices) = (0, 0, 0);
+        let mut nullable_seen = false;
         while at < markers.len() {
             let first = records[markers[at]];
             let mut end = at + 1;
@@ -335,8 +415,9 @@ impl Layout {
                         && c.arg0() < d.arg0()
                 }
                 1 if group.len() == 2 => {
-                    first.arg1() == 0
-                        && records[group[1]].arg1() == 2
+                    let minimum = first.arg1() & 8;
+                    first.arg1() == minimum
+                        && records[group[1]].arg1() == (minimum | 2)
                         && first.arg0() < records[group[1]].arg0()
                 }
                 2 if group.len() == 3 => {
@@ -349,11 +430,13 @@ impl Layout {
                 _ => false,
             };
             check(valid, markers[at])?;
+            nullable_seen |= kind == 1 && first.arg1() & 8 != 0;
             groups[count] = at;
             count += 1;
             choices += usize::from(kind == 0);
             at = end;
         }
+        check(nullable_schema == nullable_seen, 0)?;
         groups[..count].sort_unstable_by_key(|&group| {
             let range = scope(records, markers, group);
             (range.start, core::cmp::Reverse(range.end), range.first)

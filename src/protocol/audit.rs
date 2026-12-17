@@ -2,18 +2,19 @@
 use super::{
     ExecutionStorage, ExecutionWitness, InterpretationError, Layout, PathError, Protocol,
     RouteChoice, SourcePath, Unfold, Unfolded,
-    interpret::for_each_observation,
+    interpret::{CheckedInterpretation, for_each_observation},
     unfolding::{NodeKind, generate::Derivations},
+    weave::{WeaveAuditError, WeaveSearchStorage, WeaveStorage, WeaveWitness, try_observed_weave},
 };
 use crate::Capture;
 use hibana::runtime::tap;
 
 /// Caller-owned witness outputs. No application state or authority is stored.
-pub struct AuditStorage<'a> {
+pub struct AuditStorage<'a, 'q> {
     /// Maximum number of source-derivation nodes to search.
     pub unfolding: &'a mut [Unfold],
     /// Complete capture ordering, occurrence and acceptance outputs.
-    pub execution: ExecutionStorage<'a>,
+    pub execution: ExecutionStorage<'a, 'q>,
 }
 
 /// A checked interpretation, borrowing its source and all evidence outputs.
@@ -35,6 +36,26 @@ pub struct Audit<'p, 'a> {
 }
 
 impl<'p, 'a> Audit<'p, 'a> {
+    pub(super) fn check(
+        path: SourcePath<'p, 'a, 'a>,
+        captures: &[Capture<'_>],
+        execution: ExecutionWitness<'a>,
+        prospective: &mut [Unfold],
+        workspace: &mut [usize],
+    ) -> Result<Self, super::ExecutionError> {
+        path.check_execution(captures, &execution, prospective, workspace)?;
+        Ok(Self { path, execution })
+    }
+
+    /// Consume only the exact tuple accepted by an interpreter final replay.
+    /// There are no replacement path, capture or execution arguments.
+    pub(super) fn from_checked_interpretation(
+        checked: CheckedInterpretation<'p, 'a, 'a, 'a, '_, '_>,
+    ) -> Self {
+        let (path, execution) = checked.into_parts();
+        Self { path, execution }
+    }
+
     /// Source-derived path, including each selected dynamic route occurrence.
     pub fn path(&self) -> &SourcePath<'p, 'a, 'a> {
         &self.path
@@ -51,8 +72,13 @@ impl<'p, 'a> Audit<'p, 'a> {
 pub enum AuditError {
     /// Temporary and retained caller storage is too short.
     Workspace { required: usize, actual: usize },
+    /// A checked nullable candidate needs more original-layout slots than
+    /// the caller supplied. This is not exhaustion or a protocol verdict.
+    ExpandedCapacity { required: usize, actual: usize },
     /// Invalid capture evidence or insufficient execution output storage.
     Evidence(InterpretationError),
+    /// A retained nullable candidate failed its independent final replay.
+    Weave(WeaveAuditError),
     /// No derivation within the caller's capacity yielded a checked execution.
     Exhausted { derivation_capacity: usize },
     /// Required arithmetic cannot be represented on this target.
@@ -88,8 +114,70 @@ impl<'p> Protocol<'p> {
         }
     }
 
+    // A finite route cannot give an actor an opposite positive query after
+    // that actor committed in its other arm. Earlier callbacks and polls do
+    // not fix an arm. Decline every overlapping original roll, including a
+    // positive roll or one nested inside an arm, before using this condition.
+    fn finite_resolver_history_conflict(&self, captures: &[Capture<'_>], session: u32) -> bool {
+        let layout = Layout::checked(*self);
+        for capture in captures {
+            for (position, &current) in capture.records().iter().enumerate() {
+                if current.id() != tap::RESOLVER_AUDIT
+                    || current.arg0() != session
+                    || !matches!(current.causal_key() as u8, 0 | 1)
+                {
+                    continue;
+                }
+                let key = (current.arg1() >> 16) as u16;
+                if key >> 13 != 0
+                    || !self.records[layout.choices.clone()].iter().any(|choice| {
+                        choice.causal_key() == key
+                            && choice.arg1() == u32::from(current.arg1() as u16) + 1
+                    })
+                {
+                    continue;
+                }
+                let Some(bounds) = self.scope(key) else {
+                    continue;
+                };
+                let Some(split) = bounds.split else {
+                    continue;
+                };
+                if self.records[bounds.first].arg1() & 4 != 0
+                    || self.records[layout.scopes.clone()].iter().any(|marker| {
+                        marker.causal_key() >> 13 == 1
+                            && marker.arg1() & 3 == 0
+                            && self.scope(marker.causal_key()).is_none_or(|roll| {
+                                roll.start < bounds.end && bounds.start < roll.end
+                            })
+                    })
+                {
+                    continue;
+                }
+                // Capture::new checked these producer ordinals. Every full
+                // custody order preserves them; no other producer's arrival
+                // position or clock is compared here. The raw source origin
+                // is bounded by interval comparison, never used as an index.
+                if capture.records()[..position].iter().any(|prior| {
+                    let origin = u32::from(prior.arg1() as u16);
+                    matches!(
+                        prior.id(),
+                        tap::ENDPOINT_SEND | tap::ENDPOINT_RECV | tap::ENDPOINT_SESSION
+                    ) && prior.arg0() == session
+                        && prior.causal_key() >> 8 == current.causal_key() >> 8
+                        && bounds.start <= origin
+                        && origin < bounds.end
+                        && u8::from(origin >= split) != current.causal_key() as u8
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Eight search words and five retained words per derivation node, one
-    /// actor word and three immutable locators per possible message, three per
+    /// actor word, retained-choice word and three immutable locators per possible message, three per
     /// binary source boundary, four per route interval plus its count, and
     /// reusable checking workspace, three words per possible route choice and
     /// the marker group and first observed arm preference indexed by route key.
@@ -103,10 +191,21 @@ impl<'p> Protocol<'p> {
         captures: &[Capture<'_>],
         derivation_capacity: usize,
     ) -> Result<usize, AuditError> {
-        let layout = Layout::checked(*self);
         let events = self.audit_event_capacity(derivation_capacity)?;
+        self.audit_workspace_for_events(captures, derivation_capacity, events)
+    }
+
+    // Ordinary positive audit retains its previous bound. Nullable proposal
+    // callers independently bound the actual expanded layout, without first
+    // allocating source_events * derivation_capacity event arrays.
+    pub(super) fn audit_workspace_for_events(
+        &self,
+        captures: &[Capture<'_>],
+        derivation_capacity: usize,
+        events: usize,
+    ) -> Result<usize, AuditError> {
+        let layout = Layout::checked(*self);
         let parts = Layout::path_index_words(events).ok_or(AuditError::Overflow)?;
-        let query = layout.query_words(events).ok_or(AuditError::Overflow)?;
         // Also ensure every insertion interval's enumeration is representable.
         events
             .checked_mul(events.checked_add(1).ok_or(AuditError::Overflow)?)
@@ -114,6 +213,14 @@ impl<'p> Protocol<'p> {
         let records = captures
             .iter()
             .try_fold(0usize, |n, c| n.checked_add(c.records().len()))
+            .ok_or(AuditError::Overflow)?;
+        let query = layout
+            .control_query_words(
+                events,
+                derivation_capacity,
+                records,
+                super::prospective::has_unavailable(captures),
+            )
             .ok_or(AuditError::Overflow)?;
         let execution = records
             .checked_mul(9)
@@ -137,7 +244,7 @@ impl<'p> Protocol<'p> {
                 )
             })
             .and_then(|n| n.checked_add(layout.sources.len()))
-            .and_then(|n| n.checked_add(events))
+            .and_then(|n| n.checked_add(events.checked_mul(2)?))
             .and_then(|n| n.checked_add(parts))
             .and_then(|n| n.checked_add(events.checked_mul(3)?))
             .and_then(|n| n.checked_add(events.saturating_sub(1).checked_mul(2)?))
@@ -161,16 +268,69 @@ impl<'p> Protocol<'p> {
     pub fn audit<'a>(
         &self,
         captures: &[Capture<'_>],
-        storage: AuditStorage<'a>,
+        storage: AuditStorage<'a, '_>,
         workspace: &'a mut [usize],
-    ) -> Result<Audit<'p, 'a>, AuditError> {
+    ) -> Result<Audit<'p, 'a>, AuditError>
+    where
+        'p: 'a,
+    {
+        self.audit_search(captures, storage, workspace, None, &mut [])
+    }
+
+    /// Extend the existing finite source search with nullable order proposals
+    /// derived from the original source and genuine captured operations.
+    /// Every proposal passes the same full source, ownership and execution
+    /// checks as an explicitly supplied witness. Exhaustion is not rejection
+    /// of the protocol, and this heuristic claims no complete SP enumeration.
+    pub fn audit_with_weaves<'a>(
+        &self,
+        captures: &[Capture<'_>],
+        storage: AuditStorage<'a, '_>,
+        weaves: WeaveSearchStorage<'a>,
+        workspace: &'a mut [usize],
+    ) -> Result<Audit<'p, 'a>, AuditError>
+    where
+        'p: 'a,
+    {
+        if !self.has_nullable() {
+            return self.audit(captures, storage, workspace);
+        }
+        let capacity = storage.unfolding.len();
+        let events = weaves.event_capacity;
+        weaves.check_capacity(self.weave_storage_capacity(events)?)?;
+        let required = self.weave_audit_workspace_len(captures, capacity, events)?;
+        if workspace.len() < required {
+            return Err(AuditError::Workspace {
+                required,
+                actual: workspace.len(),
+            });
+        }
+        let ordinary = self.audit_workspace_for_events(captures, capacity, events)?;
+        let (workspace, extra) = workspace[..required].split_at_mut(ordinary);
+        self.audit_search(captures, storage, workspace, Some(weaves), extra)
+    }
+
+    fn audit_search<'a>(
+        &self,
+        captures: &[Capture<'_>],
+        storage: AuditStorage<'a, '_>,
+        workspace: &'a mut [usize],
+        mut weaves: Option<WeaveSearchStorage<'a>>,
+        extra: &mut [usize],
+    ) -> Result<Audit<'p, 'a>, AuditError>
+    where
+        'p: 'a,
+    {
         let AuditStorage {
             unfolding,
             execution,
         } = storage;
         let capacity = unfolding.len();
-        let events = self.audit_event_capacity(capacity)?;
-        let required = self.audit_workspace_len(captures, capacity)?;
+        let events = match &weaves {
+            Some(storage) => storage.event_capacity,
+            None => self.audit_event_capacity(capacity)?,
+        };
+        let required = self.audit_workspace_for_events(captures, capacity, events)?;
         if workspace.len() < required {
             return Err(AuditError::Workspace {
                 required,
@@ -183,7 +343,7 @@ impl<'p> Protocol<'p> {
         );
         let (demand, rest) = rest.split_at_mut(layout.sources.len());
         let (proof, rest) = rest.split_at_mut(5 * capacity);
-        let (actors, scratch) = rest.split_at_mut(events);
+        let (actors, scratch) = rest.split_at_mut(2 * events);
         let (parts, scratch) = scratch.split_at_mut(Layout::path_index_words(events).unwrap());
         let (choices, scratch) = scratch.split_at_mut(3 * events);
         let (children, scratch) = scratch.split_at_mut(2 * events.saturating_sub(1));
@@ -198,7 +358,19 @@ impl<'p> Protocol<'p> {
             order,
             occurrences,
             acceptances,
+            prospective_unfolding,
         } = execution;
+        if super::prospective::has_unavailable(captures) {
+            let required = self.prospective_unfolding_capacity(capacity)?;
+            if prospective_unfolding.len() < required {
+                return Err(AuditError::Evidence(InterpretationError::Evidence(
+                    super::ExecutionError::ProspectiveUnfolding {
+                        required,
+                        actual: prospective_unfolding.len(),
+                    },
+                )));
+            }
+        }
         let count = captures.iter().map(|capture| capture.records().len()).sum();
         if order.len() != count {
             return Err(AuditError::Evidence(InterpretationError::Order {
@@ -206,16 +378,50 @@ impl<'p> Protocol<'p> {
                 actual: order.len(),
             }));
         }
+        if self.finite_resolver_history_conflict(captures, session) {
+            return Err(AuditError::Exhausted {
+                derivation_capacity: capacity,
+            });
+        }
         required_commits(captures, session, demand, search);
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Seed {
+            SourceCounts,
+            RefusalCounts,
+            PooledParallelCuts,
             ParallelCuts,
             Observations,
+            PrefixOverlap,
             Counts,
         }
-        let (size, selected, accepted) = 'search: {
-            for kind in [Seed::ParallelCuts, Seed::Observations, Seed::Counts] {
-                let observed = kind != Seed::Counts;
+        let (size, selected, accepted, woven) = 'search: {
+            for kind in [
+                Seed::SourceCounts,
+                Seed::RefusalCounts,
+                Seed::PooledParallelCuts,
+                Seed::ParallelCuts,
+                Seed::Observations,
+                Seed::PrefixOverlap,
+                Seed::Counts,
+            ] {
+                // This additional nullable proposal preserves the original
+                // counted source before the old retained-insertion seed.
+                // Ordinary positive audit keeps its exact original ordering.
+                if matches!(kind, Seed::SourceCounts | Seed::RefusalCounts) && weaves.is_none() {
+                    continue;
+                }
+                // A complete single producer can propose one cut respecting
+                // all its actors. A rejected proposal leaves every original
+                // seed and the independent execution checker unchanged.
+                if matches!(kind, Seed::PooledParallelCuts | Seed::PrefixOverlap)
+                    && captures.len() != 1
+                {
+                    continue;
+                }
+                let observed = !matches!(
+                    kind,
+                    Seed::SourceCounts | Seed::RefusalCounts | Seed::Counts
+                );
                 let mut seed = if observed {
                     // Interpretation can rewrite the order buffer. Reconstruct
                     // the original producer arrivals before the next proposal.
@@ -229,18 +435,51 @@ impl<'p> Protocol<'p> {
                     let records = order
                         .iter()
                         .map(|id| &captures[id.producer].records()[id.ordinal]);
-                    let storage = if kind == Seed::ParallelCuts {
+                    let storage = if matches!(
+                        kind,
+                        Seed::PooledParallelCuts | Seed::ParallelCuts | Seed::PrefixOverlap
+                    ) {
                         &mut *search
                     } else {
                         &mut search[..8 * capacity]
                     };
-                    super::unfolding::generate::observed_seed(
+                    if kind == Seed::PrefixOverlap {
+                        // Preserve the three original observed seeds first.
+                        // This proposal adds no capture record or body visit.
+                        super::unfolding::generate::prefix_overlap_seed(
+                            *self,
+                            (captures, records),
+                            session,
+                            &mut *unfolding,
+                            storage,
+                            proof,
+                        )
+                    } else {
+                        super::unfolding::generate::observed_seed(
+                            *self,
+                            (captures, records),
+                            session,
+                            kind == Seed::PooledParallelCuts,
+                            &mut *unfolding,
+                            storage,
+                            proof,
+                        )
+                    }
+                } else if kind == Seed::SourceCounts {
+                    super::unfolding::generate::source_count_seed(
                         *self,
-                        (captures, records),
+                        captures,
                         session,
                         &mut *unfolding,
-                        storage,
-                        proof,
+                        search,
+                    )
+                } else if kind == Seed::RefusalCounts {
+                    super::unfolding::generate::refusal_count_seed(
+                        *self,
+                        captures,
+                        session,
+                        &mut *unfolding,
+                        search,
                     )
                 } else {
                     super::unfolding::generate::seed(
@@ -255,20 +494,31 @@ impl<'p> Protocol<'p> {
                 // next seed, and the derivation enumerator uses only node rows.
                 let (nodes, counts) = search.split_at_mut(8 * capacity);
                 let mut derivations = Derivations::new(*self, &mut *unfolding, nodes);
-                while let Some(size) = seed
-                    .take()
-                    .or_else(|| if observed { None } else { derivations.next() })
-                {
+                while let Some(size) = seed.take().or_else(|| {
+                    if kind == Seed::Counts {
+                        derivations.next()
+                    } else {
+                        None
+                    }
+                }) {
                     let Ok(source) = self.unfolding(&derivations.steps[..size], proof) else {
                         continue;
                     };
                     if source.event_count() > events {
+                        if weaves.is_some() {
+                            return Err(AuditError::ExpandedCapacity {
+                                required: source.event_count(),
+                                actual: events,
+                            });
+                        }
                         continue;
                     }
                     let slack = &mut counts[..layout.sources.len()];
                     if !occurrence_slack(
                         demand,
-                        (0..source.event_count()).map(|event| source.origin(event).unwrap()),
+                        (0..source.event_count())
+                            .filter(|&event| !source.dormant(event))
+                            .map(|event| source.origin(event).unwrap()),
                         slack,
                     ) {
                         continue;
@@ -315,6 +565,7 @@ impl<'p> Protocol<'p> {
                                     actors,
                                     parts,
                                     scratch,
+                                    None,
                                 );
                                 match path {
                                     Ok(path) if chosen == selected => {
@@ -326,6 +577,7 @@ impl<'p> Protocol<'p> {
                                                 order: &mut *order,
                                                 occurrences: &mut *occurrences,
                                                 acceptances: &mut *acceptances,
+                                                prospective_unfolding: &mut *prospective_unfolding,
                                             },
                                             scratch,
                                         ) {
@@ -334,10 +586,37 @@ impl<'p> Protocol<'p> {
                                                     size,
                                                     selected,
                                                     witness.acceptances.len(),
+                                                    None,
                                                 );
                                             }
                                             Err(InterpretationError::NoInterpretation) => {}
                                             Err(error) => return Err(AuditError::Evidence(error)),
+                                        }
+                                        if let Some(weaves) = weaves.as_mut()
+                                            && let Some((nodes, cuts, accepted)) =
+                                                try_observed_weave(
+                                                    path,
+                                                    captures,
+                                                    weaves,
+                                                    ExecutionStorage {
+                                                        session,
+                                                        observed_producers,
+                                                        order: &mut *order,
+                                                        occurrences: &mut *occurrences,
+                                                        acceptances: &mut *acceptances,
+                                                        prospective_unfolding:
+                                                            &mut *prospective_unfolding,
+                                                    },
+                                                    extra,
+                                                )
+                                                .map_err(AuditError::Evidence)?
+                                        {
+                                            break 'search (
+                                                size,
+                                                selected,
+                                                accepted,
+                                                Some((nodes, cuts)),
+                                            );
                                         }
                                         selected
                                     }
@@ -358,7 +637,7 @@ impl<'p> Protocol<'p> {
                                 }
                             }
                         };
-                        if observed {
+                        if kind != Seed::Counts {
                             break;
                         }
                         let Some(index) = choices[..3 * selected]
@@ -384,8 +663,10 @@ impl<'p> Protocol<'p> {
                             } else {
                                 split..end
                             };
-                            for &origin in &origins[discarded] {
-                                slack[origin] += 1;
+                            for event in discarded {
+                                if !source.dormant(event) {
+                                    slack[origins[event]] += 1;
+                                }
                             }
                         }
                         choices[3 * index + 2] ^= 1;
@@ -416,9 +697,27 @@ impl<'p> Protocol<'p> {
             occurrences,
             acceptances: &acceptances[..accepted],
         };
-        path.check_execution(captures, &execution, scratch)
-            .map_err(|e| AuditError::Evidence(InterpretationError::Evidence(e)))?;
-        Ok(Audit { path, execution })
+        if let Some((nodes, cuts)) = woven {
+            let weaves = weaves.expect("a woven winner retains its caller-owned outputs");
+            path.check_weave(
+                captures,
+                WeaveWitness {
+                    nodes: &weaves.nodes[..nodes],
+                    cuts: &weaves.cuts[..cuts],
+                },
+                WeaveStorage {
+                    geometry: weaves.geometry,
+                    cuts: &mut weaves.evidence[..cuts],
+                },
+                execution,
+                prospective_unfolding,
+                extra,
+            )
+            .map_err(AuditError::Weave)
+        } else {
+            Audit::check(path, captures, execution, prospective_unfolding, scratch)
+                .map_err(|e| AuditError::Evidence(InterpretationError::Evidence(e)))
+        }
     }
 }
 
@@ -519,6 +818,11 @@ fn route_choices(
         let (kind, split, end) = source
             .indexed_branch(node, boundaries)
             .expect("checked boundary");
+        // Only one actual Dormant body supplies no internal choices. A route
+        // ABOVE separately dormant children still needs its own source arm.
+        if source.dormant_span([start, end]) {
+            continue;
+        }
         let (take_left, take_right) = match kind {
             NodeKind::Message => unreachable!("binary boundary"),
             NodeKind::Choice(key, fixed) => {
@@ -553,13 +857,19 @@ fn route_choices(
                 // This sibling is inactive in every completion of the prefix.
                 // A copy in a different visit still supplies its own budget.
                 if count > applied {
-                    let discarded = &origins[if right { start..split } else { split..end }];
-                    for (index, &origin) in discarded.iter().enumerate() {
+                    let discarded = if right { start..split } else { split..end };
+                    for event in discarded.clone() {
+                        if source.dormant(event) {
+                            continue;
+                        }
+                        let origin = origins[event];
                         let Some(left) = slack[origin].checked_sub(1) else {
                             // Only the completed decisions affect the next
                             // candidate. This decision spent a partial prefix.
-                            for &restored in &discarded[..index] {
-                                slack[restored] += 1;
+                            for restored in discarded.start..event {
+                                if !source.dormant(restored) {
+                                    slack[origins[restored]] += 1;
+                                }
                             }
                             return Err(count);
                         };
@@ -645,6 +955,12 @@ fn route_preference(
     }
     false
 }
+
+#[cfg(test)]
+mod nullable_tests;
+
+#[cfg(test)]
+mod finite_resolver_history_tests;
 
 #[cfg(test)]
 mod tests {

@@ -6,6 +6,66 @@ use hibana::{g, runtime::program::project, runtime::tap};
 use std::{vec, vec::Vec};
 
 #[test]
+fn public_route_visits_keep_distinct_repetitions_and_interior_events() {
+    let global = g::route(
+        g::seq(
+            g::send::<7, 7, g::Msg<1, ()>>(),
+            g::send::<7, 7, g::Msg<2, ()>>(),
+        ),
+        g::seq(
+            g::send::<7, 7, g::Msg<3, ()>>(),
+            g::send::<7, 7, g::Msg<4, ()>>(),
+        ),
+    )
+    .resolve::<77>()
+    .roll();
+    let snapshot: Vec<_> = tap::projected(&project::<7>(&global)).collect();
+    let scope = snapshot
+        .iter()
+        .find(|row| row.id() == tap::PROJECTED_CHOICE)
+        .unwrap()
+        .causal_key();
+    let mut storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut storage).unwrap();
+    let steps = [
+        Unfold::Source,
+        Unfold::Once(0),
+        Unfold::Source,
+        Unfold::More([1, 2]),
+    ];
+    let mut expansion = vec![0; Protocol::unfolding_workspace_len(&steps)];
+    let source = protocol.unfolding(&steps, &mut expansion).unwrap();
+    let mut selection = vec![0; source.path_workspace_len().unwrap()];
+    let path = source
+        .select(
+            &[
+                RouteChoice {
+                    span: [0, 4],
+                    right: false,
+                },
+                RouteChoice {
+                    span: [4, 8],
+                    right: true,
+                },
+            ],
+            &mut selection,
+        )
+        .unwrap();
+    for event in 0..8 {
+        assert_eq!(
+            path.route_visit(event, scope)
+                .map(|visit| (visit.span, visit.right)),
+            Some(([event / 4 * 4, event / 4 * 4 + 4], event % 4 >= 2))
+        );
+    }
+    assert!(path.route_visit(8, scope).is_none());
+    assert!(path.route_visit(0, u16::MAX).is_none());
+    // Structural arm membership does not certify that an arm was selected.
+    assert!(path.actors(2).is_none());
+    assert!(path.route_visit(2, scope).is_some());
+}
+
+#[test]
 #[cfg(not(miri))]
 fn predecessor_sweep_matches_recursive_order_for_every_six_leaf_binary_tree() {
     use std::boxed::Box;

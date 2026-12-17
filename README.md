@@ -94,6 +94,26 @@ site to the compiled choice row to obtain the logical controller. An incoming
 frame can teach a passive receiver the arm without giving it control of the
 choice. A delegated controller can be operated by a different actor. Rejected
 resolver decisions retain that actor even without a later Endpoint commit.
+`RESOLVER_AUDIT` results `0` and `1` name Left and Right; `255` retains
+terminal rejection. Result `254` records a qualified temporary `Unavailable`.
+It names no arm, changes no custody, and adds no source point or acceptance.
+The checker requires the compiled scope and policy, its actual controller, and
+no prior live selection by that actor in the same expanded visit. An older,
+completed visit with the same source scope is distinct. A subsequent fresh
+controller poll or resolver-based selection needs a real matching decision;
+`254` cannot supply it. Genuine committed knowledge retains its existing
+meaning and does not require another callback.
+A refusal can also be supported by a separately checked prospective roll copy,
+preserving the complete old selected path and exact committed prefix. That
+copy is discarded after admission checking and is never an executed visit.
+
+The raw audit record does not identify the attempted source event, message
+kind, or send mode. EPF therefore does not claim to reconstruct the core's
+exact ordinary-Wire preadmission qualification from this record. That boundary
+is checked by the core's decoded-source proof and actual Endpoint tests. EPF
+checks the source-compatible actor, scope, expanded visit and observed
+nonselection within the complete capture. Retain the exact core revision with
+all evidence.
 The input format is versioned by the EPF image's evidence schema. Raw tap
 records have no format header, so retain their runtime revision and build
 receipt when saving a capture.
@@ -128,6 +148,10 @@ image, the registered fallback runs. Invalid decisions and VM traps reject the
 decision. A conditional policy whose input does not match also rejects; it does
 not wait or invoke the fallback. Hibana still checks which endpoint may choose
 and when it may act.
+The native fallback's structured `ResolverError::unavailable()` is preserved
+when no policy image is active. Diagnostic policy VM rejection remains
+terminal; its existing output encoding does not introduce a temporary-refusal
+opcode or reinterpret traps as temporary errors.
 
 ## What the observations establish
 
@@ -393,7 +417,7 @@ and actor probe for all valid subsets of two canonical wire-half orders;
 this is a finite comparison, not all interleavings or a general Rust refinement
 proof. Route lookup is also compared with uncached structural descent.
 
-`SourcePath::check_execution(captures, witness, workspace)` connects the complete
+`SourcePath::check_execution(captures, witness, prospective_unfolding, workspace)` connects the complete
 captures to that selected path for one named session. The witness supplies an
 expanded occurrence for every operation and control observation of that run,
 and proposed acceptance boundaries. It reuses the checked call/FIFO links:
@@ -487,6 +511,22 @@ retains its event identities and order. The checker requires the selected arm
 and checks that lifting the choice across an earlier sibling preserves its actor
 bindings. Only events from the original route supply evidence for that
 choice. Lean checks that lifting a selected route preserves source order.
+After the three original observed proposals, a single-producer prefix can
+also propose the same retained-visit chain alongside its continuation. The
+absence of a later continuation commit does not make every unobserved suffix
+operation a prerequisite of already observed reentry work. This extra proposal
+uses only the supplied capture and existing observed visits; it adds neither
+future records nor another body. It still passes all source, route, physical
+actor, custody and execution checks. A producer checkpoint establishes a
+complete captured prefix, not a permanently finished continuation.
+The CompactSource PrefixOverlapProposal claims establish that this placement
+uses the existing source-unfolding grammar, preserves occurrence capacity,
+retains the initial prefix order, and adds no order between opposite parallel
+arms. The accompanying firstChecked claims preserve the first successful
+original proposal and the exhaustive fallback. Actual Endpoint prefix tests
+also reject missing final records, reused visit occurrences and changed actors.
+These model and conformance checks are distinct from a general Rust refinement
+proof.
 The fallback enumerates source-typed derivation trees in increasing size,
 including independently repeated parallel bodies and retained-body insertion
 before, alongside and after a continuation. It searches all active route arms
@@ -559,6 +599,31 @@ one workspace word per captured record and one per producer.
 `ExecutionStorage` also supplies writable output arrays,
 including one order slot per captured record; their initial contents are ignored.
 The returned `ExecutionWitness` borrows their used portions.
+Its separate `prospective_unfolding` array holds transient `Unfold` steps for
+temporary resolver refusals. Before automatic auditing, obtain its capacity
+from `protocol.prospective_unfolding_capacity(derivation_capacity)`; for one
+already checked path, use `path.prospective_unfolding_capacity()`. Independent
+`check_execution` takes the same typed scratch as its third argument. The
+returned witness does not borrow it, and the witness/capture codec is unchanged.
+An empty array is sufficient when the complete captures contain no temporary
+refusal. Insufficient typed storage returns an explicit error.
+
+A temporary refusal can query a separately validated fresh roll copy while
+the actual complete execution retains only its performed visits. The proposal
+keeps every old selected binding and active route arm, maps every old source
+point injectively with its exact origin and actor, replays the ordinary word
+checks, and requires ordinary admission in the fresh interval. It appends no
+acceptance, selection, reset or source advance. In particular, a refused query
+does not prevent a real EOF suffix from following the preceding completed
+visit. `ProspectiveResolverQuery.lean` proves the stated model obligations,
+including old-arm preservation with an empty source-point prefix; this is
+separate from a general refinement proof of the Rust implementation.
+
+The observation format does not identify the public operation kind or live
+lease state. A resolver result and Pending poll alone cannot establish that an
+outstanding BranchSend still exists. Exact core preadmission qualification
+therefore remains a core obligation; EPF does not infer absent metadata.
+
 For a single producer, an already attributed sender of the next same-actor
 commit supplies a first route-observation candidate. An independent view or a
 later visit can make that preference wrong: both preferred variants precede
@@ -667,6 +732,16 @@ observed resolver decision in that visit unless committed knowledge already
 determines the arm. This remains retrospective evidence checking, not another
 application permission service.
 
+`proofs/TemporaryResolverUnavailable.lean` specifies the separate observed
+outcomes, the current-visit refusal rule, nonselection, unchanged successful
+and fatal decisions, and erasure of audit controls from source progress. Its
+claims preserve the existing boolean decision rule and genuine committed
+knowledge. They are conditional models of these checks, not a proof of the
+entire Rust implementation. Actual ordinary-Wire captures exercise repeated
+refusals, later real decisions, completed older visits and live branch
+knowledge; capture mutations check authority, invalid result codes, premature
+selection and transport admission.
+
 A sole producer has one complete ordinal-preserving record order. Its custody
 and FIFO correspondence are checked once and reused while source occurrences
 are attributed; multiple producers retain the full causal-order search. A reset
@@ -763,6 +838,110 @@ These models specify those checks, not a refinement proof of the whole Rust
 link constructor or dynamic source replay.
 
 ## Check locally
+
+Every successful private alternative query selects its requested target. Before
+domain refinement, the checked weave therefore excludes another event if their
+immutable original edge is absent from the weave and the edge's first literal
+is outside every checked cut body. Both directions use expanded source slots;
+literal origins are used only for the scope bounds. A range veto holds before
+any selection-dependent invocation search, so changed retained anchors or
+enclosing contexts cannot repair it. If any cut contains that first literal,
+this narrow filter leaves the event to the complete checker. Unknown origins,
+unknown scopes and Dormant padding stay conservative. One existing domain bit
+is cleared and computed once per query, without new storage or allocation.
+
+`EPFConstructedOriginLookup.lean` derives this guard from the actual invocation
+entry check and the existing `SourceCutMaskCache.nativeBoundDecision`. It covers
+all cuts and the complete finite selected-edge scan. The same padded source's
+selected-row presence is proved equal to actor presence, and
+`EPFOwnershipRejectionPrefix.lean` connects the necessary leaf exclusion to the
+existing domain propagation. No literal Binding restriction is needed for this
+edge filter. All full ownership, cut, edge, catalogue and readiness checks remain.
+
+Before enumerating alternatives of a fixed checked weave, the private query
+propagates known ownership from the original issuance in that exact weave
+order. Full retained route spans identify rows whose presence can vary.
+The first round opens both arms independently of scratch contents. Later
+rounds omit a retained span from optional coverage only when the completed
+domain permits exactly its current arm. Opposite-singleton and zero masks
+remain conservative, including stale inner masks below a different outer arm.
+Currently absent loans inside those spans remain possible; optional transfers
+join both outcomes, while a mandatory successful literal transfer can establish
+a known receiver again. Both immutable compiled actor references must be literal
+for this filter to use a row. Dynamic bindings remain unknown.
+
+A known literal mismatch only removes that leaf from the existing necessary
+domain propagation. It does not reject unrelated arms or replace the fallible
+checker. Dormant padding is never marked impossible. Temporary coverage and
+owner arrays reuse existing caller scratch; the private rejection bit is reset
+for each round and is ignored by ordinary queries. Necessary propagation
+intersects old arm permissions with the unchanged fixed/query/commit conditions.
+It repeats only when an immutable Choice boundary loses a permitted arm, so
+the total number of continuing rounds is bounded by twice the Choice count.
+No extra iteration cap, array, allocation or workspace capacity is introduced.
+The same Lean file
+below proves the successful-fold approximation, derives presence from the
+existing padded selection catalogue, and composes impossible-leaf exclusion
+with the original necessary predicate. It also proves admission using only
+visited callbacks, preservation of each viable selected child across a domain
+update, the round invariant under the existing necessary requirements, and
+strict finite decrease of arm bits. This is a checked source-model result
+with reviewed native correspondence, not an extraction proof for arbitrary Rust.
+
+The fixed-weave alternative search can retain a smaller choice prefix after
+an actual `Binding` rejection. It preserves the failed row and the last
+selected transfer of one mismatching resource, including every absent potential
+transfer between that anchor and the failure. A row is certifiable only when
+absent, or when both immutable compiled actor references are literals. Full
+enclosing route spans preserve its selectedness; successful source selection
+already requires the literal actor pair. Present dynamic bindings, other error
+kinds, and unsuccessful certification keep the original exhaustive search.
+`EPFOwnershipRejectionPrefix.lean` connects the concrete fallible ownership fold,
+last receiver, existing padded selected rows, callback order/count, deterministic
+DFS input prefix and removal of rejected candidate blocks. It proves rejection
+of the omitted alternatives, not identical first errors or arbitrary Rust
+extraction. Every survivor still passes complete ownership, source edges, cut
+catalogues, readiness and captured-history checks. No new allocation, capacity
+limit or runtime authority is introduced.
+
+An actual `EmptyVisit` after the complete selection DFS also supplies a
+rejection certificate. It retains the enclosing choices of every row in the
+original added-child proof-leaf domain, using its mapped expanded positions.
+The domain may be noncontiguous after a graft; neither its representative error
+event nor its bounding interval is substituted for that domain. The same Lean
+file proves preservation of every absent row, rejection by the unchanged
+additional-visit nonempty guard, and composition with the deterministic search
+prefix. Dynamic actor expressions need no extra assumption for an absent row.
+The completed raw retained-arm catalogue is used without constructing a
+SourcePath before its checks pass. Only the private query requests this optional
+certificate; other selectors retain their original checks without calculating it.
+
+The observed-order proposal reuses its still-dead saved-node scratch for the
+existing exact body/target cut masks. Both complete edge scans use the same
+discharge relation; an over-width catalogue uses the entire original query.
+Successful construction overwrites every saved node triple before a caller
+can restore it. Failed attempts may leave different dead scratch bytes and do
+not expose a snapshot. No workspace limit, selected literal, checked degree,
+tie order, binding check, proposal fallback, or independent replay is removed.
+The whole-body original-literal join also uses the checked scope-group query
+already proved equal to the raw root-source walk. `EPFObservedCutCache.lean`
+connects these changes to the existing source-order, cut-mask and proposal
+theorems, including exact checked subtraction and the full continuation. Its
+native correspondence assumptions remain explicit; this is not Rust extraction.
+
+An overlap batch also preserves the earliest finite observation of an operation
+that is still blocked by a source prerequisite or its current binding. The
+unchanged ready leader advances; additional members cannot start beyond that
+frontier. Degree and ownership remain fixed during the append scan, so the
+minimum is computed once per batch and recomputed after the original flush.
+This prevents a long independent call from pulling later work and resource
+loans ahead of an earlier operation that is waiting on the current batch.
+`EPFObservedFrontier` in the same Lean file proves every original append gate,
+the fixed blocked set, the final finite-fold horizon bound, unique ready batch
+members and leader progress. It retains the original complete-checker handoff.
+This intentionally changes proposal geometry; it does not claim equality with
+the old candidate, completeness of the heuristic, or acceptance from timestamps.
+No allocation, workspace bound, ownership update or independent check changes.
 
 ```sh
 ./tools/check.sh

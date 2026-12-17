@@ -55,6 +55,7 @@ fn check(
         AuditStorage {
             unfolding: &mut steps,
             execution: ExecutionStorage {
+                prospective_unfolding: &mut [],
                 session: 1,
                 observed_producers: &observed_producers,
                 order: &mut order,

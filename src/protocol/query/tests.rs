@@ -26,7 +26,9 @@ impl SourcePath<'_, '_, '_> {
                 *row |= prior.bit();
             }
         }
-        self.query_ready((history, &prefix), (point, actor), workspace)
+        let source = self.unfolding();
+        let mut memo = RootedMemo::new(source.protocol());
+        self.query_ready((history, &prefix), (point, actor), workspace, &mut memo)
     }
 }
 
@@ -1203,6 +1205,12 @@ fn compare(snapshot: &[tap::TapEvent], steps: &[Unfold]) {
                     path.route_at(event, scope),
                     root_route(&source, event, scope),
                     "event={event} scope={scope}"
+                );
+                assert_eq!(
+                    path.route_visit(event, scope)
+                        .map(|visit| (visit.span, visit.right)),
+                    root_route(&source, event, scope),
+                    "public visit: event={event} scope={scope}"
                 );
             }
         }

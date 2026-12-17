@@ -1,7 +1,7 @@
 //! Construct and independently check a finite capture interpretation.
 use super::{
     Acceptance, CustodyError, DeliveryError, ExecutionError, ExecutionWitness, Layout, RecordId,
-    RouteHistoryError, SourcePath, SourcePoint, execution,
+    RootedMemo, RouteHistoryError, SourcePath, SourcePoint, Unfold, execution,
 };
 use crate::Capture;
 use hibana::runtime::tap::{self, TapEvent};
@@ -28,7 +28,7 @@ pub(super) fn mark_attributions(
 
 /// Caller-owned observations and evidence outputs for complete producer captures.
 /// These arrays never hold application progress or permissions.
-pub struct ExecutionStorage<'a> {
+pub struct ExecutionStorage<'a, 'q> {
     /// Session whose source interpretation is being constructed.
     pub session: u32,
     /// Producer index of each record in the observer's arrival order. Each
@@ -42,6 +42,29 @@ pub struct ExecutionStorage<'a> {
     pub occurrences: &'a mut [Option<usize>],
     /// One output slot per completed wire call, at most the record count.
     pub acceptances: &'a mut [Acceptance],
+    /// Typed transient proof steps for noncommitting prospective refusals.
+    /// Size with Protocol::prospective_unfolding_capacity before an audit, or
+    /// SourcePath::prospective_unfolding_capacity for one fixed execution path.
+    pub prospective_unfolding: &'q mut [Unfold],
+}
+
+/// Exact immutable inputs accepted by the interpreter's complete final replay.
+/// Fields are private to this module; only that replay's Ok arm constructs it.
+/// The complete capture borrow remains held until consuming this value.
+pub(super) struct CheckedInterpretation<'p, 'u, 'w, 'a, 'c, 'r> {
+    path: SourcePath<'p, 'u, 'w>,
+    execution: ExecutionWitness<'a>,
+    _captures: &'c [Capture<'r>],
+}
+
+impl<'p, 'u, 'w, 'a> CheckedInterpretation<'p, 'u, 'w, 'a, '_, '_> {
+    pub(super) fn into_witness(self) -> ExecutionWitness<'a> {
+        self.execution
+    }
+
+    pub(super) fn into_parts(self) -> (SourcePath<'p, 'u, 'w>, ExecutionWitness<'a>) {
+        (self.path, self.execution)
+    }
 }
 
 /// No checked interpretation was constructed for this selected finite path.
@@ -93,7 +116,7 @@ pub(super) fn for_each_observation(
     Ok(())
 }
 
-impl SourcePath<'_, '_, '_> {
+impl<'p, 'u, 'w> SourcePath<'p, 'u, 'w> {
     /// Nine words per captured record, two per producer, one per expanded
     /// source event, custody space and readiness-query selection space.
     /// There is no fixed source-depth, visit-count or search-step capacity.
@@ -117,7 +140,7 @@ impl SourcePath<'_, '_, '_> {
                     .checked_add(captures.len().checked_mul(2)?)?
                     .checked_add(n)
                     .and_then(|n| n.checked_add(source.event_count()))
-                    .and_then(|n| n.checked_add(self.query_workspace_len()?))
+                    .and_then(|n| n.checked_add(self.control_query_workspace_len(captures)?))
             })
             .ok_or(InterpretationError::Overflow)
     }
@@ -138,9 +161,21 @@ impl SourcePath<'_, '_, '_> {
     pub fn interpret<'a>(
         &self,
         captures: &[Capture<'_>],
-        storage: ExecutionStorage<'a>,
+        storage: ExecutionStorage<'a, '_>,
         workspace: &mut [usize],
     ) -> Result<ExecutionWitness<'a>, InterpretationError> {
+        self.interpret_checked(captures, storage, workspace)
+            .map(CheckedInterpretation::into_witness)
+    }
+
+    /// Retain the exact checked tuple for immediate internal Audit promotion.
+    /// Public interpretation consumes this value into the same raw witness.
+    pub(super) fn interpret_checked<'a, 'c, 'r>(
+        &self,
+        captures: &'c [Capture<'r>],
+        storage: ExecutionStorage<'a, '_>,
+        workspace: &mut [usize],
+    ) -> Result<CheckedInterpretation<'p, 'u, 'w, 'a, 'c, 'r>, InterpretationError> {
         let required = self.interpretation_workspace_len(captures)?;
         if workspace.len() < required {
             return Err(InterpretationError::Workspace {
@@ -154,7 +189,21 @@ impl SourcePath<'_, '_, '_> {
             order,
             occurrences,
             acceptances,
+            prospective_unfolding,
         } = storage;
+        if super::prospective::has_unavailable(captures) {
+            let required = self
+                .prospective_unfolding_capacity()
+                .map_err(InterpretationError::Evidence)?;
+            if prospective_unfolding.len() < required {
+                return Err(InterpretationError::Evidence(
+                    ExecutionError::ProspectiveUnfolding {
+                        required,
+                        actual: prospective_unfolding.len(),
+                    },
+                ));
+            }
+        }
         let count: usize = captures.iter().map(|capture| capture.records().len()).sum();
         if order.len() != count {
             return Err(InterpretationError::Order {
@@ -170,6 +219,7 @@ impl SourcePath<'_, '_, '_> {
         }
         let source = self.unfolding();
         let protocol = source.protocol();
+        let mut memo = RootedMemo::new(protocol);
         let (next_producer, rest) = workspace[..required].split_at_mut(count);
         let (next_event, rest) = rest.split_at_mut(count);
         let (completion, rest) = rest.split_at_mut(count);
@@ -233,13 +283,17 @@ impl SourcePath<'_, '_, '_> {
                     occurrences,
                     acceptances: &acceptances[..accepted],
                 };
-                match self.check_execution(captures, &trial, tail) {
+                match self.check_execution(captures, &trial, prospective_unfolding, tail) {
                     Ok(()) => {
-                        return Ok(ExecutionWitness {
-                            session,
-                            order,
-                            occurrences,
-                            acceptances: &acceptances[..accepted],
+                        return Ok(CheckedInterpretation {
+                            path: *self,
+                            execution: ExecutionWitness {
+                                session,
+                                order,
+                                occurrences,
+                                acceptances: &acceptances[..accepted],
+                            },
+                            _captures: captures,
                         });
                     }
                     Err(ExecutionError::Workspace { required, actual }) => {
@@ -473,7 +527,13 @@ impl SourcePath<'_, '_, '_> {
                             if !self.matches_record(record, event) {
                                 continue;
                             }
-                            if matches!(record.id(), tap::RESOLVER_AUDIT | tap::ROUTE_ARM_SELECTION)
+                            let unavailable = record.id() == tap::RESOLVER_AUDIT
+                                && record.causal_key() as u8 == 254;
+                            if !unavailable
+                                && matches!(
+                                    record.id(),
+                                    tap::RESOLVER_AUDIT | tap::ROUTE_ARM_SELECTION
+                                )
                             {
                                 let (span, right) = self
                                     .route_at(event, (record.arg1() >> 16) as u16)
@@ -511,7 +571,9 @@ impl SourcePath<'_, '_, '_> {
                                 occurrences: &occurrences[..=depth],
                                 acceptances: &[],
                             };
-                            let agrees = self.resolver_agrees(captures, &prefix_witness, depth)
+                            let resolver_agrees =
+                                self.resolver_agrees(captures, &prefix_witness, depth);
+                            let agrees = (unavailable || resolver_agrees)
                                 && self.poll_agrees(captures, &prefix_witness, depth);
                             occurrences[depth] = previous;
                             if !agrees {
@@ -609,6 +671,7 @@ impl SourcePath<'_, '_, '_> {
                                         (execution::points(&word[..word_len]), prefix),
                                         (point, (record.causal_key() >> 8) as u8),
                                         query,
+                                        &mut memo,
                                     ) {
                                         continue;
                                     }
@@ -617,6 +680,7 @@ impl SourcePath<'_, '_, '_> {
                                         execution::points(&word[..word_len]),
                                         (point, word_len / 2),
                                         |prior| prefix[prior.event()] & prior.bit() != 0,
+                                        &mut memo,
                                     )
                                     .is_err()
                                 {
@@ -625,20 +689,34 @@ impl SourcePath<'_, '_, '_> {
                             } else if matches!(
                                 record.id(),
                                 tap::RESOLVER_AUDIT | tap::ROUTE_ARM_SELECTION
-                            ) && ![
-                                SourcePoint::Local(event),
-                                SourcePoint::Accepted(event),
-                                SourcePoint::Received(event),
-                            ]
-                            .into_iter()
-                            .any(|point| {
-                                point.query_preconditions(|prior| {
-                                    prefix[prior.event()] & prior.bit() != 0
-                                }) && self.query_ready(
+                            ) && !(if unavailable {
+                                self.unavailable_ready(
                                     (execution::points(&word[..word_len]), prefix),
-                                    (point, (record.causal_key() >> 8) as u8),
+                                    event,
+                                    (record.causal_key() >> 8) as u8,
+                                    (record.arg1() >> 16) as u16,
+                                    resolver_agrees,
+                                    prospective_unfolding,
                                     query,
+                                    &mut memo,
                                 )
+                            } else {
+                                [
+                                    SourcePoint::Local(event),
+                                    SourcePoint::Accepted(event),
+                                    SourcePoint::Received(event),
+                                ]
+                                .into_iter()
+                                .any(|point| {
+                                    point.query_preconditions(|prior| {
+                                        prefix[prior.event()] & prior.bit() != 0
+                                    }) && self.query_ready(
+                                        (execution::points(&word[..word_len]), prefix),
+                                        (point, (record.causal_key() >> 8) as u8),
+                                        query,
+                                        &mut memo,
+                                    )
+                                })
                             }) {
                                 continue;
                             }
@@ -648,6 +726,7 @@ impl SourcePath<'_, '_, '_> {
                                         execution::points(&word[..word_len]),
                                         (SourcePoint::Accepted(event), word_len / 2),
                                         |prior| prefix[prior.event()] & prior.bit() != 0,
+                                        &mut memo,
                                     )
                                     .is_err()
                             {
@@ -875,7 +954,8 @@ impl SourcePath<'_, '_, '_> {
             record.arg1() as u16
         };
         choice.is_some_and(|right| {
-            (arm == u16::from(right) || record.id() == tap::RESOLVER_AUDIT && arm == 255)
+            (arm == u16::from(right)
+                || record.id() == tap::RESOLVER_AUDIT && matches!(arm, 254 | 255))
                 && (record.id() != tap::SCOPE_REENTRY || source.reentered(event, scope))
         })
     }

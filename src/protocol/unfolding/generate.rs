@@ -17,11 +17,61 @@ pub(crate) fn observed_seed<'r>(
         impl ExactSizeIterator<Item = &'r tap::TapEvent> + Clone,
     ),
     session: u32,
+    pooled_only: bool,
     steps: &mut [Unfold],
     workspace: &mut [usize],
     sizes: &mut [usize],
 ) -> Option<usize> {
-    if steps.is_empty()
+    observed_seed_with_prefix_overlap(
+        protocol,
+        (captures, records),
+        session,
+        (pooled_only, false),
+        steps,
+        workspace,
+        sizes,
+    )
+}
+
+/// An additional single-producer prefix proposal. The observed body count is
+/// unchanged. A continuation with no later commit need not precede every
+/// retained visit; the complete path/execution checker still decides.
+pub(crate) fn prefix_overlap_seed<'r>(
+    protocol: Protocol<'_>,
+    evidence: (
+        &[Capture<'r>],
+        impl ExactSizeIterator<Item = &'r tap::TapEvent> + Clone,
+    ),
+    session: u32,
+    steps: &mut [Unfold],
+    workspace: &mut [usize],
+    sizes: &mut [usize],
+) -> Option<usize> {
+    observed_seed_with_prefix_overlap(
+        protocol,
+        evidence,
+        session,
+        (true, true),
+        steps,
+        workspace,
+        sizes,
+    )
+}
+
+fn observed_seed_with_prefix_overlap<'r>(
+    protocol: Protocol<'_>,
+    (captures, records): (
+        &[Capture<'r>],
+        impl ExactSizeIterator<Item = &'r tap::TapEvent> + Clone,
+    ),
+    session: u32,
+    (pooled_only, prefix_overlap): (bool, bool),
+    steps: &mut [Unfold],
+    workspace: &mut [usize],
+    sizes: &mut [usize],
+) -> Option<usize> {
+    if pooled_only && captures.len() != 1
+        || steps.is_empty()
         || !records.clone().any(|event| {
             event.id() == tap::SCOPE_REENTRY && event.arg0() == session && event.arg1() >> 29 == 1
         })
@@ -64,7 +114,7 @@ pub(crate) fn observed_seed<'r>(
                 .all(|marker| marker.causal_key() >> 13 != 1);
         let append = |step, output: &mut usize, steps: &mut [Unfold], sizes: &mut [usize]| {
             let size = match step {
-                Unfold::Source => region.end - region.start,
+                Unfold::Source | Unfold::Dormant => region.end - region.start,
                 Unfold::Once(body)
                 | Unfold::Between {
                     earlier: body,
@@ -162,6 +212,7 @@ pub(crate) fn observed_seed<'r>(
                                     retained,
                                     visit,
                                     captures.len() == 1,
+                                    pooled_only,
                                 ),
                                 (steps, sizes, &mut output, Some(last)),
                                 (cut_counts, &mut frames[5 * (depth + 1)..]),
@@ -184,6 +235,7 @@ pub(crate) fn observed_seed<'r>(
                                 key,
                                 body,
                                 right,
+                                prefix_overlap,
                             )
                             .map(|placement| (key, placement))
                         } else {
@@ -407,6 +459,7 @@ pub(crate) fn observed_seed<'r>(
                 protocol,
                 captures,
                 session,
+                pooled_only,
                 (steps, output, workspace),
                 sizes,
             ));
@@ -432,6 +485,7 @@ fn normalize_parallel_cut<'r>(
         u16,
         usize,
         bool,
+        bool,
     ),
     (steps, sizes, output, spare): (&mut [Unfold], &mut [usize], &mut usize, Option<usize>),
     (counts, scratch): (&mut [usize], &mut [usize]),
@@ -456,6 +510,7 @@ fn normalize_parallel_cut<'r>(
                 evidence.2,
                 evidence.3,
                 evidence.4,
+                evidence.5,
             ),
             counts,
             stack,
@@ -475,6 +530,7 @@ fn normalize_parallel_cut<'r>(
             scope,
             at,
             width,
+            evidence.5,
             (evidence.0.clone(), evidence.1, evidence.2),
             stack,
         );
@@ -516,6 +572,7 @@ fn observed_enclosing_choice<'r>(
     span: [usize; 2],
     earlier: usize,
     minimum_width: usize,
+    pooled_only: bool,
     (records, session, retained): (impl Iterator<Item = &'r tap::TapEvent> + Clone, u32, u16),
     stack: &mut [usize],
 ) -> Option<Unfold> {
@@ -571,6 +628,24 @@ fn observed_enclosing_choice<'r>(
                     _ => continue,
                 };
                 if before && after && fixed.is_none_or(|arm| arm == right) {
+                    // The independent LiftChoice checker rejects a sibling
+                    // containing another visit of this same source choice.
+                    // Skip that unusable proposal and keep searching for a
+                    // separated choice in the pooled candidate.
+                    let sibling = if choice_on_right {
+                        start..split
+                    } else {
+                        split..end
+                    };
+                    if pooled_only
+                        && sibling.into_iter().any(|event| {
+                            expanded.origin(event).is_some_and(|origin| {
+                                (bounds.start..bounds.end).contains(&u32::from(origin))
+                            })
+                        })
+                    {
+                        continue;
+                    }
                     return Some(Unfold::LiftChoice {
                         earlier,
                         parent: [start, split, end],
@@ -595,11 +670,12 @@ fn observed_enclosing_choice<'r>(
 fn observed_parallel_cut<'r>(
     expanded: super::Unfolded<'_, '_>,
     scope: [usize; 2],
-    (records, session, retained, visit, single_producer): (
+    (records, session, retained, visit, single_producer, pooled_only): (
         impl Iterator<Item = &'r tap::TapEvent> + Clone,
         u32,
         u16,
         usize,
+        bool,
         bool,
     ),
     counts: &mut [usize],
@@ -646,6 +722,11 @@ fn observed_parallel_cut<'r>(
             None
         };
         if let Some(placement @ (branches, _)) = pooled.or_else(|| {
+            // Keep the pooled proposal's complete prefix/suffix demands.
+            // The original seed still tries the actor-local fallback.
+            if pooled_only {
+                return None;
+            }
             parallel_cut_at_reset(
                 expanded,
                 scope,
@@ -957,6 +1038,7 @@ fn resumed_visits<'r>(
     key: u16,
     body: Region,
     continuation: Region,
+    prefix_overlap: bool,
 ) -> Option<ResumedVisits> {
     let reset =
         |row: &tap::TapEvent| row.id() == tap::SCOPE_REENTRY && row.arg1() >> 16 == u32::from(key);
@@ -983,10 +1065,12 @@ fn resumed_visits<'r>(
         }
     }
     if crossed {
-        // When all observed continuation work preceded the resumed visits,
-        // keep it before them. Placing both arms in parallel can invent
-        // overlapping uses of an endpoint the continuation already returned.
-        return Some(if last_continuation? < first_resume? {
+        // The original seed keeps all earlier observed continuation work
+        // before the resumed visits. A later prefix proposal may instead leave
+        // the same continuation beside them. The unchanged source/path checker
+        // rejects overlapping resource uses and the execution checker still
+        // requires every recorded operation to have its exact occurrence.
+        return Some(if last_continuation? < first_resume? && !prefix_overlap {
             ResumedVisits::After(visits)
         } else {
             ResumedVisits::Alongside(visits)
@@ -1028,6 +1112,117 @@ pub(crate) fn seed(
     protocol: Protocol<'_>,
     captures: &[Capture<'_>],
     session: u32,
+    steps: &mut [Unfold],
+    workspace: &mut [usize],
+) -> Option<usize> {
+    let size = source_count_seed(protocol, captures, session, steps, workspace)?;
+    let capacity = steps.len();
+    Some(retained_seed(
+        protocol,
+        captures,
+        session,
+        false,
+        (steps, size, &mut workspace[..8 * capacity]),
+        &mut [],
+    ))
+}
+
+/// Preserve the original source constructors while proposing visit counts from
+/// genuine send publications and receives. Nullable weaving needs this form as
+/// well as the existing retained-insertion preference. No poll creates a visit,
+/// and this is only a proposal to the unchanged independent full checker.
+pub(crate) fn source_count_seed(
+    protocol: Protocol<'_>,
+    captures: &[Capture<'_>],
+    session: u32,
+    steps: &mut [Unfold],
+    workspace: &mut [usize],
+) -> Option<usize> {
+    source_count_seed_inner(protocol, captures, session, false, steps, workspace)
+}
+
+/// A separate preference for source-typed hypothetical query visits. The
+/// original publication/receive seed remains first. No unavailable audit is
+/// added to actual demand, turned into a publication, or used as visit credit.
+pub(crate) fn refusal_count_seed(
+    protocol: Protocol<'_>,
+    captures: &[Capture<'_>],
+    session: u32,
+    steps: &mut [Unfold],
+    workspace: &mut [usize],
+) -> Option<usize> {
+    if !super::super::prospective::has_unavailable(captures) {
+        return None;
+    }
+    source_count_seed_inner(protocol, captures, session, true, steps, workspace)
+}
+
+// A producer's actual query may need an uncommitted original roll copy after
+// the last visit known to that same actor. Repeated refusals propose the same
+// copy. Only the full source/capture checker can establish its invocation.
+fn query_visit_preference(
+    layout: &Layout,
+    protocol: Protocol<'_>,
+    body: Region,
+    captures: &[Capture<'_>],
+    session: u32,
+) -> Option<usize> {
+    let marker = body.first.checked_sub(1)?;
+    let roll = protocol
+        .records
+        .get(layout.scopes.start + marker)?
+        .causal_key();
+    if roll >> 13 != 1 {
+        return None;
+    }
+    let mut preferred = 0;
+    for capture in captures {
+        for (at, query) in capture.records().iter().enumerate() {
+            if query.id() != tap::RESOLVER_AUDIT
+                || query.arg0() != session
+                || query.causal_key() as u8 != 254
+            {
+                continue;
+            }
+            let Some(guard) = protocol.scope((query.arg1() >> 16) as u16) else {
+                continue;
+            };
+            if (guard.start as usize) < body.start || guard.end as usize > body.end {
+                continue;
+            }
+            let same_actor = |row: &tap::TapEvent| {
+                row.arg0() == session && row.causal_key() >> 8 == query.causal_key() >> 8
+            };
+            let prior = &capture.records()[..at];
+            let known = prior.iter().any(|row| {
+                same_actor(row)
+                    && super::super::execution::committed(*row)
+                    && (body.start..body.end).contains(&usize::from(row.arg1() as u16))
+            });
+            let visits = if known {
+                prior
+                    .iter()
+                    .filter(|row| {
+                        same_actor(row)
+                            && row.id() == tap::SCOPE_REENTRY
+                            && row.arg1() >> 16 == u32::from(roll)
+                    })
+                    .count()
+                    .checked_add(2)?
+            } else {
+                1
+            };
+            preferred = preferred.max(visits);
+        }
+    }
+    Some(preferred)
+}
+
+fn source_count_seed_inner(
+    protocol: Protocol<'_>,
+    captures: &[Capture<'_>],
+    session: u32,
+    query_preference: bool,
     steps: &mut [Unfold],
     workspace: &mut [usize],
 ) -> Option<usize> {
@@ -1098,6 +1293,17 @@ pub(crate) fn seed(
             *output += 1;
             Some(slot)
         };
+        let query_visits = if query_preference && phase == 0 {
+            match head {
+                Head::Roll(body) => {
+                    query_visit_preference(&layout, protocol, body, captures, session)?
+                        .div_ceil(factor)
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
         let compact = phase == 0
             && counts[region.start..region.end]
                 .iter()
@@ -1152,6 +1358,18 @@ pub(crate) fn seed(
                     steps,
                 )?)
             }
+            (0, Head::Roll(body))
+                if !region.rolled
+                    && protocol.records[layout.scopes.start + body.first - 1].arg1() == 8
+                    && query_visits == 0
+                    && counts[body.start..body.end].iter().all(|&count| count == 0) =>
+            {
+                // A zero-demand preference is only a candidate. The complete
+                // capture checker still rejects any accepted/published/received
+                // operation or admission query attributed to this padding.
+                // Source remains available in the independent enumeration.
+                Some(append(Unfold::Dormant, &mut output, steps)?)
+            }
             (0, Head::Roll(body)) => {
                 frames[5 * depth + 4] = 1;
                 let child = depth + 1;
@@ -1159,6 +1377,7 @@ pub(crate) fn seed(
                     return None;
                 }
                 let (visits, _) = visits(&layout, protocol, body, counts, factor, receives, direct);
+                let visits = visits.max(query_visits);
                 first[depth] = visits;
                 put(frames, child, layout.canonical(protocol, body));
                 frames[5 * child + 4] = 0;
@@ -1178,13 +1397,7 @@ pub(crate) fn seed(
         };
         returned = result;
         if depth == 0 {
-            return Some(retained_seed(
-                protocol,
-                captures,
-                session,
-                (steps, output, &mut workspace[..8 * capacity]),
-                &mut [],
-            ));
+            return Some(output);
         }
         depth -= 1;
     }
@@ -1199,6 +1412,7 @@ fn retained_seed(
     protocol: Protocol<'_>,
     captures: &[Capture<'_>],
     session: u32,
+    pooled_only: bool,
     (steps, size, workspace): (&mut [Unfold], usize, &mut [usize]),
     proof: &mut [usize],
 ) -> usize {
@@ -1335,7 +1549,7 @@ fn retained_seed(
             Unfold::Before { .. } | Unfold::Alongside { .. } | Unfold::Between { .. }
         );
         let count = match &mut step {
-            Unfold::Source => rows[5 * at + 4],
+            Unfold::Source | Unfold::Dormant => rows[5 * at + 4],
             Unfold::Once(body) => {
                 *body = mapped[*body];
                 counts[*body]
@@ -1422,12 +1636,23 @@ fn retained_seed(
             let (key, region, visit) =
                 retained_visit(protocol, steps, rows, retained).expect("identified retained visit");
             let count = counts[mapped[body]];
-            let normalized = if mapped[at] == node && !cut_counts.is_empty() {
-                let scope = [counts[node] - counts[mapped[right]], counts[node]];
+            let normalized = if !cut_counts.is_empty() && (mapped[at] == node || pooled_only) {
+                // Previous grafts stay inside this continuation. Keep its
+                // unchanged left boundary but include every already inserted
+                // body when proposing the next cut in the pooled candidate.
+                let current = mapped[at];
+                let scope = [counts[node] - counts[mapped[right]], counts[current]];
                 captures.iter().find_map(|capture| {
                     normalize_parallel_cut(
-                        (protocol, get(rows, at), node, scope),
-                        (capture.records().iter(), session, key, visit, true),
+                        (protocol, get(rows, at), current, scope),
+                        (
+                            capture.records().iter(),
+                            session,
+                            key,
+                            visit,
+                            true,
+                            pooled_only,
+                        ),
                         (steps, counts, &mut output, None),
                         (cut_counts, proof),
                     )
@@ -1490,7 +1715,14 @@ fn retained_seed(
                             let (branches, through) = observed_parallel_cut(
                                 expanded,
                                 [0, expanded.event_count()],
-                                (capture.records().iter(), session, key, visit, true),
+                                (
+                                    capture.records().iter(),
+                                    session,
+                                    key,
+                                    visit,
+                                    true,
+                                    pooled_only,
+                                ),
                                 cut_counts,
                                 cut_stack,
                             )?;
@@ -1682,9 +1914,9 @@ fn retained_seed(
     used
 }
 
-fn for_each_child(step: &mut Unfold, mut visit: impl FnMut(&mut usize)) {
+pub(super) fn for_each_child(step: &mut Unfold, mut visit: impl FnMut(&mut usize)) {
     match step {
-        Unfold::Source => (),
+        Unfold::Source | Unfold::Dormant => (),
         Unfold::Once(child)
         | Unfold::LiftChoice { earlier: child, .. }
         | Unfold::Between {
@@ -2026,7 +2258,7 @@ fn visit_range(
                 break;
             }
             match steps[at] {
-                Unfold::Source => {
+                Unfold::Source | Unfold::Dormant => {
                     event += 1;
                     break;
                 }
@@ -2278,7 +2510,16 @@ fn configuration(
 ) -> Option<(Unfold, Children)> {
     let size = end - begin + 1;
     if size == 1 {
-        return (rank == 0).then_some((Unfold::Source, [None; 3]));
+        return match rank {
+            0 => Some((Unfold::Source, [None; 3])),
+            1 if !region.rolled
+                && matches!(head, Head::Roll(body)
+                    if protocol.records[layout.scopes.start + body.first - 1].arg1() == 8) =>
+            {
+                Some((Unfold::Dormant, [None; 3]))
+            }
+            _ => None,
+        };
     }
     let partitions = size.saturating_sub(2);
     match head {
@@ -2429,7 +2670,7 @@ mod tests {
                 observation(4, tap::ENDPOINT_SEND, 8 << 8, 0),
             ];
             records.sort_unstable_by_key(|row| row.ts());
-            let placement = resumed_visits(records.iter(), 1, roll, body, continuation);
+            let placement = resumed_visits(records.iter(), 1, roll, body, continuation, false);
             assert!(if completes_before_reentry {
                 matches!(placement, Some(ResumedVisits::After(1)))
             } else {
@@ -2759,6 +3000,7 @@ mod tests {
             protocol,
             &captures,
             1,
+            false,
             (&mut steps, initial.len(), &mut scratch),
             &mut proof,
         );
@@ -2871,12 +3113,19 @@ mod tests {
         let mut proof = vec![0; Protocol::unfolding_workspace_len(&steps[..size])];
         let source = protocol.unfolding(&steps[..size], &mut proof).unwrap();
         let mut storage = vec![0; source.path_workspace_len().unwrap()];
-        let (actors, rest) = storage.split_at_mut(source.event_count());
+        let (actors, rest) = storage.split_at_mut(2 * source.event_count());
         let (parts, scratch) =
             rest.split_at_mut(Layout::path_index_words(source.event_count()).unwrap());
         source.index_source(parts, actors, scratch).unwrap();
         let path = source
-            .select_by(|_, _, _| Ok(true), |_, _| true, actors, parts, scratch)
+            .select_by(
+                |_, _, _| Ok(true),
+                |_, _| true,
+                actors,
+                parts,
+                scratch,
+                None,
+            )
             .unwrap();
         let mut counts = vec![[0usize; 2]; Layout::checked(protocol).sources.len()];
         let mut word = vec![];
@@ -3117,6 +3366,7 @@ mod tests {
             protocol,
             (&captures, records.iter()),
             1,
+            false,
             &mut steps,
             &mut workspace,
             &mut sizes,
@@ -3173,7 +3423,7 @@ mod tests {
         let mut proof = vec![0; Protocol::unfolding_workspace_len(&steps[..count])];
         let source = protocol.unfolding(&steps[..count], &mut proof).unwrap();
         let mut workspace = vec![0; source.path_workspace_len().unwrap()];
-        let (actors, rest) = workspace.split_at_mut(source.event_count());
+        let (actors, rest) = workspace.split_at_mut(2 * source.event_count());
         let (parts, scratch) =
             rest.split_at_mut(Layout::path_index_words(source.event_count()).unwrap());
         source.index_source(parts, actors, scratch).unwrap();
@@ -3185,6 +3435,7 @@ mod tests {
                 actors,
                 parts,
                 scratch,
+                None,
             )
             .unwrap();
         let selected = (0..source.event_count())

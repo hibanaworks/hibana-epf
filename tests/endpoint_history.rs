@@ -210,6 +210,352 @@ impl Transport for &DelayedPublication {
 }
 
 #[test]
+fn every_coowned_head_poll_must_agree_with_its_actual_resolver_result() {
+    use hibana_epf::{Acceptance, AuditStorage, ExecutionStorage, Unfold};
+
+    type FirstFile = Msg<101, Endpoint<'static, 3>>;
+    type First = Msg<103, ()>;
+    type Second = Msg<104, ()>;
+    let source = g::seq(
+        g::send::<0, 2, FirstFile>(),
+        g::route(g::send::<3, 1, First>(), g::send::<2, 1, Second>()).resolve::<77>(),
+    );
+    let p0 = project::<0>(&source);
+    let p2 = project::<2>(&source);
+    let p3 = project::<3>(&source);
+    let snapshot: Vec<_> = tap::projected(&p2).collect();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+
+    for right in [false, true] {
+        let rows = Cell::new(Vec::new());
+        let recorder = |event| {
+            let mut captured = rows.take();
+            captured.push(event);
+            rows.set(captured);
+        };
+        let decision = (right, Cell::new(0usize));
+        let transport = DelayedPublication {
+            inbox: Cell::new(Ok(None)),
+            reader: Cell::new(None),
+            // SAFETY: this fresh physical resource has exactly one initial
+            // binding, which the actual loan moves to the service actor.
+            resource: Some(unsafe { EndpointBinding::new() }),
+            backpressured_receiver: None,
+        };
+        let mut slab = [0; 65536];
+        let mut storage = SessionKitStorage::uninit();
+        let kit = storage.init().rendezvous(&mut slab, transport).unwrap();
+        kit.observe(&recorder);
+        kit.set_resolver(
+            &p3,
+            ResolverRef::<77>::decision_state(&decision, |decision| {
+                decision.1.set(decision.1.get() + 1);
+                Ok(if decision.0 {
+                    DecisionArm::Right
+                } else {
+                    DecisionArm::Left
+                })
+            }),
+        )
+        .unwrap();
+        let mut first_owner = kit.enter(SessionId::new(1), &p0).unwrap();
+        let mut service = kit.enter(SessionId::new(1), &p2).unwrap();
+        let first_file = kit.enter(SessionId::new(1), &p3).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first_file = {
+            let mut sending = core::pin::pin!(first_owner.send::<FirstFile>(first_file));
+            assert!(sending.as_mut().poll(&mut cx).is_pending());
+            let receiving = core::pin::pin!(service.recv::<FirstFile>());
+            let Poll::Ready(Ok(file)) = receiving.poll(&mut cx) else {
+                panic!("the first actual loan must be received")
+            };
+            assert!(matches!(
+                sending.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            file
+        };
+        {
+            let mut sending = core::pin::pin!(async {
+                if right {
+                    service.send::<Second>(&()).await
+                } else {
+                    first_file.send::<First>(&()).await
+                }
+            });
+            assert!(sending.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(decision.1.get(), 1);
+        let captured = rows.take();
+        let checkpoint = kit.tap().checkpoint();
+        assert_eq!(
+            captured
+                .iter()
+                .rev()
+                .find(|row| row.id() == tap::SEND_POLL)
+                .unwrap()
+                .causal_key() as u8,
+            if right { 2 } else { 3 },
+        );
+        assert!(!captured.iter().any(|row| {
+            row.id() == tap::ROUTE_ARM_SELECTION
+                || row.id() == tap::ENDPOINT_SEND && matches!(row.arg1() as u16, 1 | 2)
+        }));
+        let check = |records: &[TapEvent]| {
+            let captures = [Capture::new(records, checkpoint).unwrap()];
+            let capacity = 2 * records.len() + 1;
+            let mut unfolding = vec![Unfold::Source; capacity];
+            let mut order = vec![
+                RecordId {
+                    producer: 0,
+                    ordinal: 0
+                };
+                records.len()
+            ];
+            let mut occurrences = vec![None; records.len()];
+            let mut acceptances = vec![
+                Acceptance {
+                    first_poll: RecordId {
+                        producer: 0,
+                        ordinal: 0
+                    },
+                    before: 0,
+                };
+                records.len()
+            ];
+            let observed = vec![0; records.len()];
+            let mut workspace = vec![0; protocol.audit_workspace_len(&captures, capacity).unwrap()];
+            protocol
+                .audit(
+                    &captures,
+                    AuditStorage {
+                        unfolding: &mut unfolding,
+                        execution: ExecutionStorage {
+                            prospective_unfolding: &mut [],
+                            session: 1,
+                            observed_producers: &observed,
+                            order: &mut order,
+                            occurrences: &mut occurrences,
+                            acceptances: &mut acceptances,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .map(|_| ())
+        };
+        assert!(check(&captured).is_ok(), "right={right}: {captured:?}");
+        let mut invalid = captured.clone();
+        let audit = invalid
+            .iter_mut()
+            .find(|row| row.id() == tap::RESOLVER_AUDIT)
+            .unwrap();
+        let mut bytes: [u8; 16] = (*audit).into();
+        bytes[7] ^= 1;
+        *audit = bytes.into();
+        assert!(check(&invalid).is_err(), "right={right}: {invalid:?}");
+    }
+}
+
+#[test]
+fn a_waiting_coowned_head_is_auditable_before_and_after_the_same_future_resumes() {
+    use hibana_epf::{Acceptance, AuditStorage, ExecutionStorage, Unfold};
+
+    type Loan = Msg<101, Endpoint<'static, 3>>;
+    type First = Msg<103, ()>;
+    type Second = Msg<104, ()>;
+    type FirstReceived = Msg<105, ()>;
+    type SecondReceived = Msg<106, ()>;
+    let source = g::seq(
+        g::send::<0, 2, Loan>(),
+        g::seq(
+            g::route(
+                g::seq(g::send::<2, 1, First>(), g::send::<1, 2, FirstReceived>()),
+                g::seq(g::send::<3, 1, Second>(), g::send::<1, 3, SecondReceived>()),
+            )
+            .resolve::<78>()
+            .roll(),
+            g::send::<2, 0, Loan>(),
+        ),
+    );
+    let p0 = project::<0>(&source);
+    let p1 = project::<1>(&source);
+    let p2 = project::<2>(&source);
+    let p3 = project::<3>(&source);
+    let snapshot: Vec<_> = tap::projected(&p2).collect();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+    let rows = Cell::new(Vec::new());
+    let recorder = |event| {
+        let mut captured = rows.take();
+        captured.push(event);
+        rows.set(captured);
+    };
+    let selected = Cell::new(DecisionArm::Left);
+    let transport = DelayedPublication {
+        inbox: Cell::new(Ok(None)),
+        reader: Cell::new(None),
+        // SAFETY: this is the sole initial binding of this fresh resource.
+        resource: Some(unsafe { EndpointBinding::new() }),
+        backpressured_receiver: None,
+    };
+    let mut slab = [0; 65536];
+    let mut storage = SessionKitStorage::uninit();
+    let kit = storage.init().rendezvous(&mut slab, transport).unwrap();
+    kit.observe(&recorder);
+    kit.set_resolver(
+        &p2,
+        ResolverRef::<78>::decision_state(&selected, |selected| Ok(selected.get())),
+    )
+    .unwrap();
+    let sid = SessionId::new(2);
+    let mut original_owner = kit.enter(sid, &p0).unwrap();
+    let mut receiver = kit.enter(sid, &p1).unwrap();
+    let mut service = kit.enter(sid, &p2).unwrap();
+    let resource = kit.enter(sid, &p3).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut resource = {
+        let mut sending = core::pin::pin!(original_owner.send::<Loan>(resource));
+        assert!(sending.as_mut().poll(&mut cx).is_pending());
+        let receiving = core::pin::pin!(service.recv::<Loan>());
+        let Poll::Ready(Ok(resource)) = receiving.poll(&mut cx) else {
+            panic!("the actual resource loan must complete")
+        };
+        assert!(matches!(
+            sending.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        resource
+    };
+    let audit_current_prefix = || {
+        let captured = rows.take();
+        let checkpoint = kit.tap().checkpoint();
+        let result = {
+            let captures = [Capture::new(&captured, checkpoint).unwrap()];
+            let capacity = 2 * captured.len() + 1;
+            let mut unfolding = vec![Unfold::Source; capacity];
+            let mut order = vec![
+                RecordId {
+                    producer: 0,
+                    ordinal: 0
+                };
+                captured.len()
+            ];
+            let mut occurrences = vec![None; captured.len()];
+            let mut acceptances = vec![
+                Acceptance {
+                    first_poll: RecordId {
+                        producer: 0,
+                        ordinal: 0
+                    },
+                    before: 0,
+                };
+                captured.len()
+            ];
+            let observed = vec![0; captured.len()];
+            let mut workspace = vec![0; protocol.audit_workspace_len(&captures, capacity).unwrap()];
+            protocol
+                .audit(
+                    &captures,
+                    AuditStorage {
+                        unfolding: &mut unfolding,
+                        execution: ExecutionStorage {
+                            prospective_unfolding: &mut [],
+                            session: sid.raw(),
+                            observed_producers: &observed,
+                            order: &mut order,
+                            occurrences: &mut occurrences,
+                            acceptances: &mut acceptances,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .map(|_| ())
+        };
+        let count = captured.len();
+        assert!(
+            result.is_ok(),
+            "prefix {count}: {result:?}; records={captured:?}; checkpoint={checkpoint:?}"
+        );
+        rows.set(captured);
+    };
+    {
+        // This one future survives both resolver-only waits and its eventual
+        // physical send. Audits use the entire actual capture at every cut.
+        let mut waiting = core::pin::pin!(resource.send::<Second>(&()));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        audit_current_prefix();
+        {
+            let mut sending = core::pin::pin!(service.send::<First>(&()));
+            assert!(sending.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                core::pin::pin!(receiver.recv::<First>()).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                sending.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        {
+            let mut sending = core::pin::pin!(receiver.send::<FirstReceived>(&()));
+            assert!(sending.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                core::pin::pin!(service.recv::<FirstReceived>()).poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(matches!(
+                sending.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        // Match the real receiver's uninterrupted localside continuation:
+        // consume its actual acknowledgement, then update the resolver data
+        // before another task polls the waiting request. Keeping an old
+        // committed decision after the complete arm is a separate refusal
+        // boundary, not the fresh/uncommitted wait being exercised here.
+        selected.set(DecisionArm::Right);
+        audit_current_prefix();
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        audit_current_prefix();
+        assert!(matches!(
+            core::pin::pin!(receiver.recv::<Second>()).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    {
+        let mut sending = core::pin::pin!(receiver.send::<SecondReceived>(&()));
+        assert!(sending.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            core::pin::pin!(resource.recv::<SecondReceived>()).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            sending.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    {
+        let mut returning = core::pin::pin!(service.send::<Loan>(resource));
+        assert!(returning.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            core::pin::pin!(original_owner.recv::<Loan>()).poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+        assert!(matches!(
+            returning.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    audit_current_prefix();
+}
+
+#[test]
 fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_publication() {
     type Loan = Msg<7, Endpoint<'static, 3>>;
     type Use = Msg<8, ()>;
@@ -486,7 +832,7 @@ fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_public
             acceptances: &acceptances,
         };
         workspace.resize(path.execution_workspace_len(&inputs, &witness).unwrap(), 0);
-        path.check_execution(&inputs, &witness, &mut workspace)
+        path.check_execution(&inputs, &witness, &mut [], &mut workspace)
             .unwrap();
         let mut inferred = vec![None; witnessed.len()];
         let mut inferred_acceptances = vec![
@@ -512,6 +858,7 @@ fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_public
             .interpret(
                 &inputs,
                 hibana_epf::ExecutionStorage {
+                    prospective_unfolding: &mut [],
                     session: 110,
                     observed_producers: &observed_producers,
                     order: &mut inferred_order,
@@ -529,7 +876,7 @@ fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_public
             assert_eq!(automatic.occurrences[position], occurrences[expected]);
         }
         assert_eq!(automatic.acceptances.len(), 4);
-        path.check_execution(&inputs, &automatic, &mut workspace)
+        path.check_execution(&inputs, &automatic, &mut [], &mut workspace)
             .unwrap();
         // Exercise the public constructor from only the immutable compiled
         // snapshot and the three actual runtime capture prefixes. Neither the
@@ -547,6 +894,7 @@ fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_public
                 hibana_epf::AuditStorage {
                     unfolding: &mut generated,
                     execution: hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 110,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -577,7 +925,7 @@ fn separate_producer_captures_match_real_loans_and_rolled_receipts_before_public
             ..witness
         };
         assert!(
-            path.check_execution(&inputs, &alias_witness, &mut workspace)
+            path.check_execution(&inputs, &alias_witness, &mut [], &mut workspace)
                 .is_err()
         );
         for delivery in deliveries {
@@ -893,7 +1241,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 path.execution_workspace_len(&[capture], &witness).unwrap(),
                 0,
             );
-            path.check_execution(&[capture], &witness, &mut workspace)
+            path.check_execution(&[capture], &witness, &mut [], &mut workspace)
                 .unwrap();
             let mut inferred = vec![None; order.len()];
             let mut inferred_acceptances = vec![
@@ -913,6 +1261,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 .interpret(
                     &[capture],
                     hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 98,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -927,6 +1276,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 path.interpret(
                     &[capture],
                     hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 98,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -941,6 +1291,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 path.interpret(
                     &[capture],
                     hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 98,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -955,6 +1306,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 path.interpret(
                     &[capture],
                     hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 98,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -966,7 +1318,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 Err(hibana_epf::InterpretationError::Acceptances { required: 1, .. })
             ));
             assert!(matches!(
-                path.check_execution(&[capture], &witness, &mut workspace[..1]),
+                path.check_execution(&[capture], &witness, &mut [], &mut workspace[..1]),
                 Err(hibana_epf::ExecutionError::Workspace { .. })
             ));
             let short = hibana_epf::ExecutionWitness {
@@ -974,7 +1326,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 ..witness
             };
             assert!(matches!(
-                path.check_execution(&[capture], &short, &mut workspace),
+                path.check_execution(&[capture], &short, &mut [], &mut workspace),
                 Err(hibana_epf::ExecutionError::Length { .. })
             ));
             for acceptance in [
@@ -996,7 +1348,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                     ..witness
                 };
                 assert!(matches!(
-                    path.check_execution(&[capture], &invalid, &mut workspace),
+                    path.check_execution(&[capture], &invalid, &mut [], &mut workspace),
                     Err(hibana_epf::ExecutionError::Acceptance { index: 0 })
                 ));
             }
@@ -1005,7 +1357,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 ..witness
             };
             assert!(matches!(
-                path.check_execution(&[capture], &absent, &mut workspace),
+                path.check_execution(&[capture], &absent, &mut [], &mut workspace),
                 Err(hibana_epf::ExecutionError::Source {
                     error: hibana_epf::WordError::Predecessor {
                         prior: hibana_epf::SourcePoint::Accepted(1),
@@ -1056,7 +1408,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 acceptances: &accepted_later,
             };
             assert_eq!(
-                path.check_execution(&[invalid], &invalid_witness, &mut workspace),
+                path.check_execution(&[invalid], &invalid_witness, &mut [], &mut workspace),
                 Err(hibana_epf::ExecutionError::Admission {
                     record: order[gate],
                     prior: hibana_epf::SourcePoint::Local(0),
@@ -1066,6 +1418,7 @@ fn source_order_is_checked_before_a_pending_transport_send_can_expose_its_frame(
                 path.interpret(
                     &[invalid],
                     hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 98,
                         observed_producers: &observed_producers,
                         order: &mut inferred_order,
@@ -1473,7 +1826,7 @@ fn a_pending_continuation_can_publish_after_the_other_view_reenters_its_roll() {
         path.execution_workspace_len(&[capture], &witness).unwrap(),
         0,
     );
-    path.check_execution(&[capture], &witness, &mut workspace)
+    path.check_execution(&[capture], &witness, &mut [], &mut workspace)
         .unwrap();
     let mut lending = core::pin::pin!(owner.send::<Loan>(resource));
     assert!(lending.as_mut().poll(&mut cx).is_pending());
@@ -1679,7 +2032,7 @@ fn an_old_send_keeps_one_call_while_another_view_finishes_reentry() {
         acceptances: &acceptances,
     };
     let mut workspace = std::vec![0; path.execution_workspace_len(&[capture], &witness).unwrap()];
-    path.check_execution(&[capture], &witness, &mut workspace)
+    path.check_execution(&[capture], &witness, &mut [], &mut workspace)
         .unwrap();
 }
 
@@ -1847,7 +2200,7 @@ fn pending_siblings_can_share_the_reset_published_by_the_first_completed_send() 
             path.execution_workspace_len(&[capture], &witness).unwrap(),
             0,
         );
-        path.check_execution(&[capture], &witness, &mut workspace)
+        path.check_execution(&[capture], &witness, &mut [], &mut workspace)
             .unwrap();
         for mutation in 0..5 {
             let mut changed = captured.clone();
@@ -2230,6 +2583,7 @@ fn actual_local_rolls_resume_after_or_within_a_shared_continuation() {
             .interpret(
                 &[capture],
                 hibana_epf::ExecutionStorage {
+                    prospective_unfolding: &mut [],
                     session: 207,
                     observed_producers: &producers,
                     order: &mut order,
@@ -2239,7 +2593,7 @@ fn actual_local_rolls_resume_after_or_within_a_shared_continuation() {
                 &mut workspace,
             )
             .unwrap();
-        path.check_execution(&[capture], &witness, &mut workspace)
+        path.check_execution(&[capture], &witness, &mut [], &mut workspace)
             .unwrap();
         assert_eq!(
             captured
@@ -2260,6 +2614,7 @@ fn actual_local_rolls_resume_after_or_within_a_shared_continuation() {
                 hibana_epf::AuditStorage {
                     unfolding: &mut generated,
                     execution: hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 207,
                         observed_producers: &producers,
                         order: &mut order,
@@ -2349,6 +2704,7 @@ fn repeated_retained_visits_can_interleave_with_repeated_continuation_visits() {
                 hibana_epf::AuditStorage {
                     unfolding: &mut unfolding,
                     execution: hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 208,
                         observed_producers: &producers,
                         order: &mut order,
@@ -2455,6 +2811,7 @@ fn retained_cohorts_can_reenter_in_a_different_order_from_the_source() {
                 hibana_epf::AuditStorage {
                     unfolding: &mut unfolding,
                     execution: hibana_epf::ExecutionStorage {
+                        prospective_unfolding: &mut [],
                         session: 209,
                         observed_producers: &producers,
                         order: &mut order,
@@ -2630,6 +2987,7 @@ fn audit_places_a_resumed_visit_between_the_prefixes_and_suffixes_of_both_arms()
                     hibana_epf::AuditStorage {
                         unfolding: &mut unfolding,
                         execution: hibana_epf::ExecutionStorage {
+                            prospective_unfolding: &mut [],
                             session: 210,
                             observed_producers: &producers,
                             order: &mut order,
@@ -2797,6 +3155,7 @@ fn the_receiver_can_supply_the_parallel_cut_when_the_sender_sees_no_continuation
             hibana_epf::AuditStorage {
                 unfolding: &mut proof,
                 execution: hibana_epf::ExecutionStorage {
+                    prospective_unfolding: &mut [],
                     session: session.raw(),
                     observed_producers: &producers,
                     order: &mut order,
@@ -2903,7 +3262,7 @@ fn an_observed_send_poll_can_end_in_a_transport_error_without_a_commit() {
             path.execution_workspace_len(&[capture], &witness).unwrap() + 2,
             0,
         );
-        path.check_execution(&[capture], &witness, &mut workspace)
+        path.check_execution(&[capture], &witness, &mut [], &mut workspace)
             .unwrap();
         let fabricated = [hibana_epf::Acceptance {
             first_poll: order[polls[0].ts() as usize],
@@ -2914,7 +3273,7 @@ fn an_observed_send_poll_can_end_in_a_transport_error_without_a_commit() {
             ..witness
         };
         assert_eq!(
-            path.check_execution(&[capture], &invalid, &mut workspace),
+            path.check_execution(&[capture], &invalid, &mut [], &mut workspace),
             Err(hibana_epf::ExecutionError::Acceptance { index: 0 })
         );
     }
@@ -3070,6 +3429,158 @@ fn learning_a_resolved_choice_is_distinct_from_invoking_its_resolver() {
                     .check_routes(&[invalid], &order, &mut workspace)
                     .is_err(),
                 "mutation {mutation}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_checkpointed_parallel_prefix_can_stop_before_any_continuation_suffix() {
+    type Revisit = Msg<1, ()>;
+    type Left = Msg<2, ()>;
+    type LeftDone = Msg<3, ()>;
+    type Right = Msg<4, ()>;
+    type RightDone = Msg<5, ()>;
+    let global = g::seq(
+        g::send::<7, 7, Revisit>().roll(),
+        g::par(
+            g::seq(g::send::<7, 7, Left>(), g::send::<7, 7, LeftDone>()),
+            g::seq(g::send::<7, 7, Right>(), g::send::<7, 7, RightDone>()),
+        ),
+    );
+    let program = project::<7>(&global);
+    let snapshot: Vec<_> = tap::projected(&program).collect();
+    let mut source_storage = vec![0; Protocol::workspace_len(&snapshot).unwrap()];
+    let protocol = Protocol::new(&snapshot, &mut source_storage).unwrap();
+    for early in [&[2u8][..], &[4][..], &[2, 4][..], &[4, 2][..]] {
+        for revisits in [1, 3] {
+            let mut slab = [0; 8192];
+            let mut storage = SessionKitStorage::uninit();
+            let kit = storage
+                .init()
+                .rendezvous(
+                    &mut slab,
+                    DelayedPublication {
+                        inbox: Cell::new(Ok(None)),
+                        reader: Cell::new(None),
+                        resource: None,
+                        backpressured_receiver: None,
+                    },
+                )
+                .unwrap();
+            let mut endpoint = kit.enter(SessionId::new(212), &program).unwrap();
+            let mut tap = kit.tap();
+            let mut captured: Vec<_> = tap.by_ref().collect();
+            let mut cx = Context::from_waker(Waker::noop());
+            for label in core::iter::once(1)
+                .chain(early.iter().copied())
+                .chain(core::iter::repeat_n(1, revisits))
+            {
+                let result = match label {
+                    1 => core::pin::pin!(endpoint.send::<Revisit>(&())).poll(&mut cx),
+                    2 => core::pin::pin!(endpoint.send::<Left>(&())).poll(&mut cx),
+                    4 => core::pin::pin!(endpoint.send::<Right>(&())).poll(&mut cx),
+                    _ => unreachable!(),
+                };
+                assert!(
+                    matches!(result, Poll::Ready(Ok(()))),
+                    "{early:?}: {result:?}"
+                );
+                captured.extend(tap.by_ref());
+            }
+            // The producer supplies this checkpoint before any suffix call.
+            let checkpoint = tap.checkpoint();
+            assert!(!captured.iter().any(|record| {
+                matches!(record.id(), tap::ENDPOINT_SEND | tap::ENDPOINT_RECV)
+                    && matches!(record.arg1() as u16, 2 | 4)
+            }));
+            let captures = [Capture::new(&captured, checkpoint).unwrap()];
+            let capacity = 2 * (snapshot.len() + captured.len()) + 1;
+            let mut unfolding = vec![hibana_epf::Unfold::Source; capacity];
+            let empty = RecordId {
+                producer: 0,
+                ordinal: 0,
+            };
+            let mut order = vec![empty; captured.len()];
+            let mut occurrences = vec![None; captured.len()];
+            let mut acceptances = vec![
+                hibana_epf::Acceptance {
+                    first_poll: empty,
+                    before: 0
+                };
+                captured.len()
+            ];
+            let producers = vec![0; captured.len()];
+            let mut workspace = vec![0; protocol.audit_workspace_len(&captures, capacity).unwrap()];
+            let audit = protocol
+                .audit(
+                    &captures,
+                    hibana_epf::AuditStorage {
+                        unfolding: &mut unfolding,
+                        execution: hibana_epf::ExecutionStorage {
+                            prospective_unfolding: &mut [],
+                            session: 212,
+                            observed_producers: &producers,
+                            order: &mut order,
+                            occurrences: &mut occurrences,
+                            acceptances: &mut acceptances,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .unwrap();
+            let path = audit.path();
+            let execution = audit.execution();
+            assert_eq!(execution.order.len(), captured.len());
+            let expanded = path.unfolding();
+            let expected: Vec<_> = core::iter::repeat_n(0, 1 + revisits)
+                .chain([1, 2, 3, 4])
+                .collect();
+            assert_eq!(
+                (0..expanded.event_count())
+                    .map(|event| expanded.origin(event).unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut independent =
+                vec![0; path.execution_workspace_len(&captures, execution).unwrap()];
+            path.check_execution(&captures, execution, &mut [], &mut independent)
+                .unwrap();
+            assert!(Capture::new(&captured[..captured.len() - 1], checkpoint).is_err());
+
+            // The additional proposal cannot reuse an earlier visit for the
+            // final committed Revisit, even though the source operation is equal.
+            let same_origin =
+                |record: &TapEvent| record.id() == tap::ENDPOINT_SEND && record.arg1() as u16 == 0;
+            let first = captured.iter().position(same_origin).unwrap();
+            let last = captured.iter().rposition(same_origin).unwrap();
+            let mut wrong_occurrence = execution.occurrences.to_vec();
+            assert_ne!(wrong_occurrence[first], wrong_occurrence[last]);
+            wrong_occurrence[last] = wrong_occurrence[first];
+            let forged = hibana_epf::ExecutionWitness {
+                session: execution.session,
+                order: execution.order,
+                occurrences: &wrong_occurrence,
+                acceptances: execution.acceptances,
+            };
+            assert!(
+                path.check_execution(&captures, &forged, &mut [], &mut independent)
+                    .is_err()
+            );
+
+            // Nor can a reentry by an unobserved actor justify that visit.
+            let mut wrong_actor = captured.clone();
+            let reentry = wrong_actor
+                .iter()
+                .position(|record| record.id() == tap::SCOPE_REENTRY)
+                .unwrap();
+            let mut bytes = <[u8; 16]>::from(wrong_actor[reentry]);
+            bytes[6] = 8;
+            wrong_actor[reentry] = bytes.into();
+            let changed = [Capture::new(&wrong_actor, checkpoint).unwrap()];
+            assert!(
+                path.check_execution(&changed, execution, &mut [], &mut independent)
+                    .is_err()
             );
         }
     }
